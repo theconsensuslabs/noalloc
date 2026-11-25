@@ -1,6 +1,7 @@
 package noalloc
 
 import (
+	"crypto/sha256"
 	"hash/maphash"
 	"path/filepath"
 	"strings"
@@ -10,8 +11,12 @@ import (
 	"github.com/theconsensuslabs/noalloc/alloctest"
 )
 
-// sinkInt is what the exercisers write to, so the compiler keeps the calls.
-var sinkInt int
+// sinkInt and sinkSum are what the exercisers write to, so the compiler keeps
+// the calls.
+var (
+	sinkInt int
+	sinkSum [sha256.Size]byte
+)
 
 // allowExercisers runs each allowlist entry that a test can vouch for the way
 // the code it covers calls it, with its arguments made beforehand, so a run
@@ -23,6 +28,10 @@ func allowExercisers() map[string]func() {
 	text := "the quick brown fox jumps"
 	seed := maphash.MakeSeed()
 	n := 7
+	// Empty, the longest that pads into one block, one that pads into two,
+	// exactly one block, one byte past it, and several blocks.
+	var msg [1000]byte
+	lengths := []int{0, 55, 56, 64, 65, len(msg)}
 	return map[string]func(){
 		"(*sync.Mutex).*": func() { mu.Lock(); sinkInt = n; mu.Unlock() },
 		"(*sync.RWMutex).*": func() {
@@ -35,6 +44,11 @@ func allowExercisers() map[string]func() {
 		},
 		"(*sync.WaitGroup).*":     func() { wg.Add(1); wg.Done(); wg.Wait() },
 		"hash/maphash.Comparable": func() { sinkInt = int(maphash.Comparable(seed, text)) },
+		"crypto/sha256.Sum256": func() {
+			for _, l := range lengths {
+				sinkSum = sha256.Sum256(msg[:l])
+			}
+		},
 	}
 }
 

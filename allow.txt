@@ -23,3 +23,7 @@ amortized: (*sync.WaitGroup).*
 # Hashing a comparable value calls the hash function the compiler writes for
 # its type, through a pointer.
 measured: hash/maphash.Comparable
+
+# SHA-256 of a slice builds its digest through New, which inlines into Sum256,
+# so the compiler devirtualizes its hash.Hash and keeps the digest on the stack.
+measured: crypto/sha256.Sum256
