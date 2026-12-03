@@ -62,7 +62,7 @@ func run(args []string, stdout, stderr io.Writer) int {
 	lineOnly := fs.String("line-only", "", "comma-separated exemption `kinds` that cover their own line but not what it calls")
 	start := fs.Bool("start", false, "write the baseline from what is found now; refuses if it exists")
 	prune := fs.Bool("prune", false, "delete the baseline lines that no longer allocate")
-	restate := fs.Bool("restate", false, "update baseline lines whose statement was reworded")
+	restate := fs.Bool("restate", false, "update baseline lines whose statement was reworded or whose escape names another predeclared type")
 	writeExemptions := fs.Bool("write-exemptions", false, "rewrite the exemptions list from the code")
 	report := fs.Bool("report", false, "print every finding with the call path that reaches it, and every exemption")
 	if err := fs.Parse(args); err != nil {
@@ -176,7 +176,7 @@ func run(args []string, stdout, stderr io.Writer) int {
 	if !*restate {
 		for _, b := range d.Baselines {
 			for _, x := range b.Restated {
-				fmt.Fprintf(stderr, "%s: %s in %s now reads %q; -restate updates the line\n", b.File, x.Old.Reason, x.Old.Func, x.New.Source)
+				fmt.Fprintf(stderr, "%s: %s; -restate updates the line\n", b.File, x)
 			}
 		}
 	}

@@ -316,13 +316,13 @@ func TestAStatementWhoseTextChangedIsRestated(t *testing.T) {
 	e := func(fn, reason, source string) Line {
 		return Line{Owner: "storage", File: "a.go", Func: fn, Reason: reason, Source: source}
 	}
-	added := []Line{e("f", "map write", "h[k]=v"), e("f", "make chan", "make(chan int)"), e("g", "map write", "x")}
-	stale := []Line{e("f", "map write", "h.Set(k,v)"), e("h", "map write", "y")}
-	pairs := restated(&added, &stale)
-	if len(pairs) != 1 || pairs[0][0].Source != "h.Set(k,v)" || pairs[0][1].Source != "h[k]=v" {
+	added := [][]Line{{e("f", "map write", "h[k]=v"), e("f", "make chan", "make(chan int)"), e("g", "map write", "x")}}
+	stale := [][]Line{{e("f", "map write", "h.Set(k,v)"), e("h", "map write", "y")}}
+	pairs := restated(added, stale)
+	if len(pairs) != 1 || pairs[0].old.Source != "h.Set(k,v)" || pairs[0].new.Source != "h[k]=v" {
 		t.Errorf("pairs %+v, want h.Set(k,v) restated as h[k]=v", pairs)
 	}
-	if len(added) != 2 || len(stale) != 1 || stale[0].Func != "h" {
+	if len(added[0]) != 2 || len(stale[0]) != 1 || stale[0][0].Func != "h" {
 		t.Errorf("left added %+v and stale %+v", added, stale)
 	}
 }

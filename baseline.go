@@ -7,6 +7,9 @@ import (
 	"os"
 	"slices"
 	"strings"
+	"sync/atomic"
+	"unicode"
+	"unicode/utf8"
 )
 
 // Line is one reason a line of a function allocates, as a baseline lists it.
@@ -15,7 +18,8 @@ import (
 // alone. A line whose key repeats in one function is listed once for each time
 // it does. A baseline holds a function to how many of its lines allocate for
 // each reason; the tokens say which lines, for whoever reads it, and a line
-// whose tokens changed is a Restatement rather than drift.
+// whose tokens changed, or whose escape names another predeclared type, is a
+// Restatement rather than drift.
 type Line struct {
 	Owner, File, Func, Reason, Source string
 	// Number is the line Check found it on. A baseline does not record it.
@@ -84,9 +88,10 @@ type Drift struct {
 type BaselineDrift struct {
 	File string
 	// Listed is what the file holds, Added what was found and is not listed,
-	// and Stale what is listed and was not found. Restated are found lines
-	// paired with listed ones of the same function and reason whose text
-	// differs, which are in neither Added nor Stale.
+	// and Stale what is listed and was not found. Restated are listed lines
+	// paired with found ones that are the same allocation restated, as
+	// restated pairs them, which are in neither Added nor Stale; a found line
+	// can be another baseline's.
 	Listed, Added, Stale []Line
 	Restated             []Restatement
 }
@@ -98,17 +103,34 @@ type Move struct {
 	From, To int
 }
 
-// Restatement is a line whose statement's text changed: the same function and
-// reason, Old as the baseline lists it and New as Check found it.
+// Restatement is a line whose statement's text changed, or whose escape now
+// names another predeclared type, in the same function: Old as the baseline
+// File lists it and New as Check found it. MovesTo is the baseline whose
+// group found New when that is not File, and empty when it is.
 type Restatement struct {
-	File     string
-	Old, New Line
+	File, MovesTo string
+	Old, New      Line
+}
+
+// String is the line as the baseline lists it and what changed in it: its
+// statement's text, or the type its escape names.
+func (x Restatement) String() string {
+	s := fmt.Sprintf("%s | %s | %s at %q", x.Old.File, x.Old.Func, x.Old.Reason, x.Old.Source)
+	if x.New.Reason != x.Old.Reason {
+		s += " now " + x.New.Reason
+	} else {
+		s += fmt.Sprintf(" now reads %q", x.New.Source)
+	}
+	if x.MovesTo != "" {
+		s += " and moves to " + x.MovesTo
+	}
+	return s
 }
 
 // Clean reports whether the lists hold exactly what Check found.
 func (d *Drift) Clean() bool {
 	for _, b := range d.Baselines {
-		if len(b.Added) > 0 || len(b.Stale) > 0 {
+		if len(b.Added) > 0 || len(b.Stale) > 0 || slices.ContainsFunc(b.Restated, func(x Restatement) bool { return x.MovesTo != "" }) {
 			return false
 		}
 	}
@@ -150,10 +172,14 @@ func (r *Ratchet) Compare(res *Result) (*Drift, error) {
 		added[i], stale[i] = diffLines(r.Lines(res, b.Group), listed)
 	}
 	d.Moves = moves(added, stale)
-	for i := range d.Baselines {
-		for _, p := range restated(&added[i], &stale[i]) {
-			d.Baselines[i].Restated = append(d.Baselines[i].Restated, Restatement{File: d.Baselines[i].File, Old: p[0], New: p[1]})
+	for _, p := range restated(added, stale) {
+		x := Restatement{File: d.Baselines[p.from].File, Old: p.old, New: p.new}
+		if p.to != p.from {
+			x.MovesTo = d.Baselines[p.to].File
 		}
+		d.Baselines[p.from].Restated = append(d.Baselines[p.from].Restated, x)
+	}
+	for i := range d.Baselines {
 		d.Baselines[i].Added, d.Baselines[i].Stale = added[i], stale[i]
 	}
 
@@ -224,19 +250,33 @@ func (r *Ratchet) Prune(d *Drift) error {
 }
 
 // Restate rewrites each baseline with the new text of its Restated lines,
-// and returns them. A pairing is a guess, so what it pairs needs review.
+// moving one whose MovesTo names another baseline there with its owner, and
+// returns them. A pairing is a guess, so what it pairs needs review.
 func (r *Ratchet) Restate(d *Drift) ([]Restatement, error) {
 	var out []Restatement
+	kept := make([][]Line, len(d.Baselines))
+	for i, b := range d.Baselines {
+		kept[i] = slices.Clone(b.Listed)
+	}
 	for i := range d.Baselines {
 		b := &d.Baselines[i]
-		kept := slices.Clone(b.Listed)
 		for _, p := range b.Restated {
 			out = append(out, p)
-			j := slices.IndexFunc(kept, func(l Line) bool { return l.Key() == p.Old.Key() })
-			kept[j].Source = p.New.Source
+			j := slices.IndexFunc(kept[i], func(l Line) bool { return l.Key() == p.Old.Key() })
+			l := kept[i][j]
+			l.Reason, l.Source = p.New.Reason, p.New.Source
+			if p.MovesTo == "" {
+				kept[i][j] = l
+				continue
+			}
+			kept[i] = slices.Delete(kept[i], j, j+1)
+			to := slices.IndexFunc(d.Baselines, func(b BaselineDrift) bool { return b.File == p.MovesTo })
+			kept[to] = append(kept[to], l)
 		}
 		b.Restated = nil
-		if err := r.writeBaseline(b.File, kept); err != nil {
+	}
+	for i := range d.Baselines {
+		if err := r.writeBaseline(d.Baselines[i].File, kept[i]); err != nil {
 			return nil, err
 		}
 	}
@@ -350,22 +390,284 @@ func moves(added, stale [][]Line) []Move {
 	return out
 }
 
-// restated pairs each new line with a stale line of the same function and
-// reason: the same allocation in a statement whose text changed. It takes the
-// pairs out of added and stale and returns them, old line first.
-func restated(added, stale *[]Line) [][2]Line {
-	var pairs [][2]Line
-	var still []Line
-	for _, l := range *added {
-		j := slices.IndexFunc(*stale, func(s Line) bool { return s.File == l.File && s.Func == l.Func && s.Reason == l.Reason })
-		if j < 0 {
-			still = append(still, l)
+// restatedPair is a stale line of baseline from paired with a new line of
+// baseline to.
+type restatedPair struct {
+	old, new Line
+	from, to int
+}
+
+// restated pairs new lines with stale lines that are the same allocation
+// restated: one of the same function and reason whose statement's text
+// changed, or one of the same function and statement whose escape names
+// another predeclared type. added and stale hold each baseline's lines. It
+// pairs as many lines as can be paired, whatever their order or baseline;
+// among those pairings it takes the fewest across baselines, then the most
+// that keep their statement, then the nearest to listing order, so reworded
+// lines pair first with first. It takes the pairs out of added and stale and
+// returns them.
+func restated(added, stale [][]Line) []restatedPair {
+	type at struct {
+		l    Line
+		b    int
+		rank int // its place among the lines of its baseline, function, and reason
+	}
+	ranked := func(lines [][]Line) []at {
+		var out []at
+		seen := map[[2]string]int{}
+		for b := range lines {
+			for _, l := range lines[b] {
+				k := [2]string{fmt.Sprint(b, " ", l.File, " ", l.Func), l.Reason}
+				out = append(out, at{l, b, seen[k]})
+				seen[k]++
+			}
+		}
+		return out
+	}
+	news, olds := ranked(added), ranked(stale)
+	owner := make([]int, len(olds)) // the new line stale line j is paired with, or -1
+	for j := range owner {
+		owner[j] = -1
+	}
+	// Lines pair only within one file and function, so each is assigned on
+	// its own.
+	var funcs []string
+	byFunc := map[string][2][]int{}
+	for i, n := range news {
+		k := n.l.File + " | " + n.l.Func
+		if _, ok := byFunc[k]; !ok {
+			funcs = append(funcs, k)
+		}
+		f := byFunc[k]
+		f[0] = append(f[0], i)
+		byFunc[k] = f
+	}
+	for j, o := range olds {
+		k := o.l.File + " | " + o.l.Func
+		if f, ok := byFunc[k]; ok {
+			f[1] = append(f[1], j)
+			byFunc[k] = f
+		}
+	}
+	for _, k := range funcs {
+		cost := func(i, j int) (pairCost, bool) {
+			pairChecks.Add(1)
+			n, o := news[i], olds[j]
+			if o.l.Reason != n.l.Reason && (o.l.Source != n.l.Source || !retyped(o.l.Reason, n.l.Reason)) {
+				return pairCost{}, false
+			}
+			var x pairCost
+			if o.b != n.b {
+				x[1] = 1
+			}
+			if o.l.Source != n.l.Source {
+				x[2] = 1
+			}
+			d := int64(n.rank - o.rank)
+			x[3] = d * d
+			return x, true
+		}
+		// Only lines that something on the other side can take go into the
+		// assignment, with the smaller side as its rows, so its work grows with
+		// the lines that can pair rather than with every line found.
+		var newSide, oldSide []int
+		taken := make([]bool, len(byFunc[k][1]))
+		for _, i := range byFunc[k][0] {
+			fits := false
+			for c, j := range byFunc[k][1] {
+				if _, ok := cost(i, j); ok {
+					fits, taken[c] = true, true
+				}
+			}
+			if fits {
+				newSide = append(newSide, i)
+			}
+		}
+		for c, j := range byFunc[k][1] {
+			if taken[c] {
+				oldSide = append(oldSide, j)
+			}
+		}
+		rows, cols, flip := newSide, oldSide, false
+		if len(oldSide) < len(newSide) {
+			rows, cols, flip = oldSide, newSide, true
+		}
+		cell := func(r, c int) (pairCost, bool) {
+			if c >= len(cols) {
+				return pairCost{1, 0, 0, 0}, true
+			}
+			if flip {
+				return cost(cols[c], rows[r])
+			}
+			return cost(rows[r], cols[c])
+		}
+		for r, c := range assign(len(rows), len(cols)+len(rows), cell) {
+			switch {
+			case c >= len(cols):
+			case flip:
+				owner[rows[r]] = cols[c]
+			default:
+				owner[cols[c]] = rows[r]
+			}
+		}
+	}
+	paired := make([]bool, len(news))
+	var pairs []restatedPair
+	for b := range stale {
+		stale[b], added[b] = nil, nil
+	}
+	for j, s := range olds {
+		if owner[j] < 0 {
+			stale[s.b] = append(stale[s.b], s.l)
 			continue
 		}
-		old := (*stale)[j]
-		*stale = slices.Delete(*stale, j, j+1)
-		pairs = append(pairs, [2]Line{old, l})
+		paired[owner[j]] = true
+		n := news[owner[j]]
+		pairs = append(pairs, restatedPair{s.l, n.l, s.b, n.b})
 	}
-	*added = still
+	for i, n := range news {
+		if !paired[i] {
+			added[n.b] = append(added[n.b], n.l)
+		}
+	}
 	return pairs
+}
+
+// pairChecks counts the pairs restated weighs, so tests can bound its work.
+var pairChecks atomic.Int64
+
+// pairCost is what one pairing costs, compared in order: a line left
+// unpaired, a pair across baselines, a pair whose statement changed, and the
+// square of how far apart the two lines are listed.
+type pairCost [4]int64
+
+func (x pairCost) plus(y pairCost) pairCost {
+	for i := range x {
+		x[i] += y[i]
+	}
+	return x
+}
+
+func (x pairCost) minus(y pairCost) pairCost {
+	for i := range x {
+		x[i] -= y[i]
+	}
+	return x
+}
+
+func (x pairCost) less(y pairCost) bool { return slices.Compare(x[:], y[:]) < 0 }
+
+// assign gives each of rows rows a distinct column of cols, rows <= cols, at
+// the least total cost, by the Hungarian method. cost reports a cell's cost
+// and whether the row may take that column; every row must be able to take
+// enough columns that an assignment exists. It returns each row's column.
+func assign(rows, cols int, cost func(r, c int) (pairCost, bool)) []int {
+	u, v := make([]pairCost, rows+1), make([]pairCost, cols+1)
+	p, way := make([]int, cols+1), make([]int, cols+1) // p[c] is the row (from 1) holding column c (from 1)
+	minv, set, used := make([]pairCost, cols+1), make([]bool, cols+1), make([]bool, cols+1)
+	for i := 1; i <= rows; i++ {
+		p[0] = i
+		j0 := 0
+		clear(set)
+		clear(used)
+		for {
+			used[j0] = true
+			i0, j1 := p[j0], 0
+			var delta pairCost
+			for j := 1; j <= cols; j++ {
+				if used[j] {
+					continue
+				}
+				if c, ok := cost(i0-1, j-1); ok {
+					if cur := c.minus(u[i0]).minus(v[j]); !set[j] || cur.less(minv[j]) {
+						minv[j], set[j], way[j] = cur, true, j0
+					}
+				}
+				if set[j] && (j1 == 0 || minv[j].less(delta)) {
+					delta, j1 = minv[j], j
+				}
+			}
+			for j := 0; j <= cols; j++ {
+				if used[j] {
+					u[p[j]] = u[p[j]].plus(delta)
+					v[j] = v[j].minus(delta)
+				} else if set[j] {
+					minv[j] = minv[j].minus(delta)
+				}
+			}
+			j0 = j1
+			if p[j0] == 0 {
+				break
+			}
+		}
+		for j0 != 0 {
+			j1 := way[j0]
+			p[j0] = p[j1]
+			j0 = j1
+		}
+	}
+	out := make([]int, rows)
+	for j := 1; j <= cols; j++ {
+		if p[j] != 0 {
+			out[p[j]-1] = j - 1
+		}
+	}
+	return out
+}
+
+// predeclaredTypes are the type names Go declares itself.
+var predeclaredTypes = []string{"any", "bool", "byte", "complex64", "complex128", "error", "float32", "float64",
+	"int", "int8", "int16", "int32", "int64", "rune", "string", "uint", "uint8", "uint16", "uint32", "uint64", "uintptr"}
+
+// retyped reports whether a and b are escape reasons that differ only in
+// predeclared type names, each where a type goes: after '[', ']', or '*', or after
+// a name, as a struct field's type follows its name. A name anywhere else, or
+// inside a quoted tag, has to match.
+func retyped(a, b string) bool {
+	if a == b || !strings.HasPrefix(a, "escapes: ") || !strings.HasPrefix(b, "escapes: ") {
+		return false
+	}
+	ta, tb := reasonTokens(a), reasonTokens(b)
+	if len(ta) != len(tb) {
+		return false
+	}
+	quoted, prev := false, ""
+	for i, x := range ta {
+		if x != tb[i] {
+			typePlace := prev == "[" || prev == "]" || prev == "*" || wordToken(prev)
+			if quoted || !typePlace || !slices.Contains(predeclaredTypes, x) || !slices.Contains(predeclaredTypes, tb[i]) {
+				return false
+			}
+		}
+		if x == `"` && prev != `\` {
+			quoted = !quoted
+		}
+		if x != " " {
+			prev = x
+		}
+	}
+	return true
+}
+
+// wordToken reports whether t is a word of reasonTokens.
+func wordToken(t string) bool {
+	r, _ := utf8.DecodeRuneInString(t)
+	return r == '_' || unicode.IsLetter(r) || unicode.IsDigit(r)
+}
+
+// reasonTokens splits s into words of letters, digits, '_', and '.', and
+// every other character on its own.
+func reasonTokens(s string) []string {
+	var out []string
+	word := func(r rune) bool { return r == '_' || r == '.' || unicode.IsLetter(r) || unicode.IsDigit(r) }
+	inWord := false
+	for _, r := range s {
+		if word(r) && inWord {
+			out[len(out)-1] += string(r)
+		} else {
+			out = append(out, string(r))
+		}
+		inWord = word(r)
+	}
+	return out
 }
