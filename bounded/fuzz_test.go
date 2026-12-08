@@ -12,7 +12,7 @@ import (
 // from Go's own maps and slices.
 
 // mapKeys is how many keys a fuzzed Map sees: few enough that they collide
-// in its slots and a deletion has entries after it to move back.
+// in its groups and a deletion has keys that passed its group.
 const mapKeys = 24
 
 // FuzzMapMatchesAGoMap sets, gets, deletes, clears, and drops keys of a Map,
@@ -46,7 +46,7 @@ func FuzzMapMatchesAGoMap(f *testing.F) {
 				v := uint16(step)
 				_, had := model[k]
 				fits := had || len(model) < limit
-				if got := m.Set(k, v); got != fits {
+				if got := m.TrySet(k, v); got != fits {
 					t.Fatalf("step %d: Set(%d) fit %v, model %v (holding %d of %d)", step, k, got, fits, len(model), limit)
 				}
 				if fits {

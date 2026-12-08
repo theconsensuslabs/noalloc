@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime/debug"
 	"slices"
 	"strings"
 	"testing"
@@ -825,5 +826,342 @@ func AllocatesOnTheArm(xs []string) (string, error) {
 		for _, f := range res.Findings {
 			t.Log(f.Func, f.Source)
 		}
+	}
+}
+
+// TestAnErrorBranchThatEndsAOnceCallMayAllocate checks that a function run
+// once in a root's call may allocate on the branch it takes when an error is
+// not nil, if that branch ends the function, as a handler that logs a failure
+// and replies with an error status does. The branch's work is then fixed for
+// the root's call. A branch that rejoins the normal path, runs in a loop, has
+// a loop of its own, or is in a function the root calls in a loop is checked,
+// and so is a loop in a module function that a failure calls, whether the
+// branch ends the function or returns its error.
+func TestAnErrorBranchThatEndsAOnceCallMayAllocate(t *testing.T) {
+	res := checkWith(t, []string{"log"}, `
+func lookup(s string) (int, error) {
+	if s == "" {
+		return 0, errors.New("empty")
+	}
+	return len(s), nil
+}
+
+//noalloc:root
+func Handle(s string) int {
+	n, err := lookup(s)
+	if err != nil {
+		log.Printf("ends: %s: %v", s, err)
+		return -1
+	}
+	return n
+}
+
+//noalloc:root
+func HandleElse(s string) int {
+	n, err := lookup(s)
+	if err == nil {
+		return n
+	}
+	if len(s) > 3 {
+		log.Printf("ends nested: %s: %v", s, err)
+		return -2
+	}
+	log.Printf("ends else: %s: %v", s, err)
+	return -1
+}
+
+//noalloc:root
+func Rejoin(s string) int {
+	n, err := lookup(s)
+	if err != nil {
+		log.Printf("rejoins: %s: %v", s, err)
+		n = 0
+	}
+	return n
+}
+
+//noalloc:root
+func InLoop(xs []string) int {
+	t := 0
+	for _, x := range xs {
+		n, err := lookup(x)
+		if err != nil {
+			log.Printf("in loop: %s: %v", x, err)
+			return -1
+		}
+		t += n
+	}
+	return t
+}
+
+//noalloc:root
+func LoopInBranch(xs []string) int {
+	_, err := lookup("")
+	if err != nil {
+		for _, x := range xs {
+			log.Printf("loop in branch: %s: %v", x, err)
+		}
+		return -1
+	}
+	return 0
+}
+
+//noalloc:root
+func CallsInLoop(xs []string) int {
+	t := 0
+	for _, x := range xs {
+		t += handleOne(x)
+	}
+	return t
+}
+
+func handleOne(s string) int {
+	n, err := lookup(s)
+	if err != nil {
+		log.Printf("called in loop: %s: %v", s, err)
+		return -1
+	}
+	return n
+}
+
+func logEach(xs []string) {
+	for _, x := range xs {
+		log.Printf("each: %s", x)
+	}
+}
+
+//noalloc:root
+func HelperInBranch(xs []string) int {
+	_, err := lookup("")
+	if err != nil {
+		logEach(xs)
+		return -1
+	}
+	return 0
+}
+
+func logReturned(xs []string) {
+	for _, x := range xs {
+		log.Printf("returned: %s", x)
+	}
+}
+
+//noalloc:root
+func HelperBeforeReturn(xs []string) (int, error) {
+	_, err := lookup("")
+	if err != nil {
+		logReturned(xs)
+		return 0, err
+	}
+	return 0, nil
+}
+
+func noteOnce(s string, err error) {
+	log.Printf("once: %s: %v", s, err)
+}
+
+type tree struct {
+	kids []*tree
+	name string
+}
+
+var lastCompared *tree
+
+func logTree(n *tree) {
+	if n == nil {
+		return
+	}
+	log.Printf("tree: %s", n.name)
+	logTree(nil)
+}
+
+//noalloc:root
+func RecursesInArm(n *tree) (int, error) {
+	_, err := lookup("")
+	if err != nil {
+		logTree(n)
+		return 0, err
+	}
+	return 0, nil
+}
+
+//noalloc:root
+func SortsInArm(xs []string) int {
+	_, err := lookup("")
+	if err != nil {
+		sort.Slice(xs, func(i, j int) bool {
+			lastCompared = &tree{name: xs[i]}
+			return xs[i] < xs[j]
+		})
+		return -1
+	}
+	return 0
+}
+
+var armOnce sync.Once
+
+//noalloc:root
+func OnceInArm(s string) int {
+	_, err := lookup(s)
+	if err != nil {
+		armOnce.Do(func() {})
+		return -1
+	}
+	return 0
+}
+
+//noalloc:root
+func HelperOnce(s string) int {
+	n, err := lookup(s)
+	if err != nil {
+		noteOnce(s, err)
+		return -1
+	}
+	return n
+}
+`)
+	logged := func(fn, what string) bool {
+		return slices.ContainsFunc(res.Findings, func(f Finding) bool {
+			return f.Func == fn && strings.Contains(f.Source, what)
+		})
+	}
+	for _, c := range []struct {
+		fn, what string
+		want     bool
+	}{
+		{"fixture.Handle", "ends:", false},
+		{"fixture.HandleElse", "ends nested:", false},
+		{"fixture.HandleElse", "ends else:", false},
+		{"fixture.Rejoin", "rejoins:", true},
+		{"fixture.InLoop", "in loop:", true},
+		{"fixture.LoopInBranch", "loop in branch:", true},
+		{"fixture.handleOne", "called in loop:", true},
+		{"fixture.logEach", "each:", true},
+		{"fixture.logReturned", "returned:", true},
+		{"fixture.noteOnce", "once:", false},
+		{"fixture.logTree", "tree:", true},
+		{"fixture.SortsInArm$(sort.Slice(xs,func(i,j int)bool{)", "&tree", true},
+	} {
+		if got := logged(c.fn, c.what); got != c.want {
+			t.Errorf("%s: the log.Printf of %q reported %v, want %v", c.fn, c.what, got, c.want)
+		}
+	}
+}
+
+// armCallForm is one way Go can call a function: decl declares a function
+// named h taking params with body, and call is the statements that call h
+// with args, from a method of *armT with t in scope.
+type armCallForm struct {
+	name string
+	decl func(h, params, body string) string
+	call func(h, args string) string
+}
+
+var armCallForms = []armCallForm{
+	{"direct",
+		func(h, p, b string) string { return "func (t *armT) " + h + "(" + p + ") {\n" + b + "\n}\n" },
+		func(h, a string) string { return "t." + h + "(" + a + ")" }},
+	{"method value",
+		func(h, p, b string) string { return "func (t *armT) " + h + "(" + p + ") {\n" + b + "\n}\n" },
+		func(h, a string) string { return "f := t." + h + "\nf(" + a + ")" }},
+	{"method expression",
+		func(h, p, b string) string { return "func (t *armT) " + h + "(" + p + ") {\n" + b + "\n}\n" },
+		func(h, a string) string { return "(*armT)." + h + "(t, " + a + ")" }},
+	{"method expression on a value type",
+		func(h, p, b string) string {
+			return "func (v armV) " + h + "(" + p + ") {\nt := v.t\n_ = t\n" + b + "\n}\n"
+		},
+		func(h, a string) string { return "(*armV)." + h + "(&armV{t}, " + a + ")" }},
+	{"interface",
+		func(h, p, b string) string {
+			return "type i" + h + " interface{ " + h + "(" + p + ") }\n\nfunc (t *armT) " + h + "(" + p + ") {\n" + b + "\n}\n"
+		},
+		func(h, a string) string { return "var i i" + h + " = t\ni." + h + "(" + a + ")" }},
+	{"func value",
+		func(h, p, b string) string { return "func " + h + "(t *armT, " + p + ") {\n" + b + "\n}\n" },
+		func(h, a string) string { return "f := " + h + "\nf(t, " + a + ")" }},
+	{"func variable",
+		func(h, p, b string) string {
+			return "var " + h + " func(t *armT, " + p + ")\n\nfunc init() {\n" + h + " = func(t *armT, " + p + ") {\n" + b + "\n}\n}\n"
+		},
+		func(h, a string) string { return h + "(t, " + a + ")" }},
+	{"generic",
+		func(h, p, b string) string { return "func " + h + "[E any](t *armT, " + p + ") {\n" + b + "\n}\n" },
+		func(h, a string) string { return h + "[int](t, " + a + ")" }},
+}
+
+// TestEveryCallFormFromAnErrorBranchIsFollowed checks the error-branch rule
+// over every way Go can call a function: what a failure calls is followed,
+// so a log line in a loop there is reported, and so is one in a function
+// that calls itself again, while one that runs once is not.
+func TestEveryCallFormFromAnErrorBranchIsFollowed(t *testing.T) {
+	type want struct{ form, kind, helper string }
+	var src strings.Builder
+	src.WriteString("\ntype armT struct{ n int }\n\ntype armV struct{ t *armT }\n")
+	var cases []want
+	for i, f := range armCallForms {
+		for _, kind := range []string{"loop", "recursion", "once"} {
+			h := fmt.Sprintf("arm%s%d", kind, i)
+			var params, body, args string
+			switch kind {
+			case "loop":
+				params, args = "xs []int", "xs"
+				body = "for _, x := range xs {\nlog.Printf(\"%d\", x)\n}"
+			case "recursion":
+				params, args = "n int", "n"
+				body = "log.Printf(\"%d\", n)\nif n > 0 {\n" + f.call(h, "n-1") + "\n}"
+			case "once":
+				params, args = "n int", "n"
+				body = "log.Printf(\"%d\", n)"
+			}
+			src.WriteString("\n" + f.decl(h, params, body))
+			fmt.Fprintf(&src, "\n//noalloc:root\nfunc (t *armT) Root%s(xs []int, n int, err error) int {\n\tif err != nil {\n%s\n\t\treturn -1\n\t}\n\treturn 0\n}\n",
+				h, f.call(h, args))
+			cases = append(cases, want{f.name, kind, h})
+		}
+	}
+	res := checkWith(t, []string{"log"}, src.String())
+	for _, c := range cases {
+		got := slices.ContainsFunc(res.Findings, func(f Finding) bool {
+			return strings.Contains(f.Func, c.helper) && !strings.Contains(f.Func, "Root") &&
+				slices.ContainsFunc(f.Reasons, func(r string) bool { return strings.Contains(r, "log.Printf") })
+		})
+		if wantIt := c.kind != "once"; got != wantIt {
+			t.Errorf("%s, %s: log.Printf reported %v, want %v", c.form, c.kind, got, wantIt)
+		}
+	}
+}
+
+// TestACycleOfWrappersEnds checks a cycle among the wrappers SSA makes: a
+// method value of a type whose method is promoted from an embedded
+// interface the type itself implements, so the promoted method's wrapper
+// calls back into the type's own wrappers. Every walk over call edges must
+// end on it, from an error branch and off one.
+func TestACycleOfWrappersEnds(t *testing.T) {
+	// A walk that does not end overflows the stack; a small one fails fast.
+	defer debug.SetMaxStack(debug.SetMaxStack(64 << 20))
+	res := checkWith(t, nil, `
+type loopIface interface{ M() }
+
+type loopT struct{ loopIface }
+
+var _ loopIface = loopT{}
+
+var _ loopIface = &loopT{}
+
+//noalloc:root
+func LoopWrappers(t loopT, err error) int {
+	f := t.M
+	if err != nil {
+		g := t.M
+		g()
+		return -1
+	}
+	f()
+	return 0
+}
+`)
+	if len(res.Roots) == 0 {
+		t.Error("no root was checked")
 	}
 }

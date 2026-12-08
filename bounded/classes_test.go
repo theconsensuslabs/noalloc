@@ -181,7 +181,7 @@ func TestABufMovesUpThroughClasses(t *testing.T) {
 }
 
 // A Map that grows through classes answers as a Go map does across random
-// sets, gets, and deletes, and gives back the slots it leaves.
+// sets, gets, and deletes, and gives back the groups it leaves.
 func TestAGrowingMapMatchesAGoMap(t *testing.T) {
 	pools := []*MapPool[int, int]{NewMapPool[int, int](8, 1), NewMapPool[int, int](32, 1), NewMapPool[int, int](128, 1)}
 	rng := rand.New(rand.NewPCG(1, 2))
@@ -192,12 +192,13 @@ func TestAGrowingMapMatchesAGoMap(t *testing.T) {
 	m.Grow(&r, NewMapClasses(pools...))
 	want := map[int]int{}
 	for range 2000 {
-		k := rng.IntN(200)
+		k := rng.IntN(300)
 		switch rng.IntN(3) {
 		case 0, 1:
-			ok := m.Set(k, k*3)
+			ok := m.TrySet(k, k*3)
 			_, had := want[k]
-			if ok != (had || len(want) < 128) {
+			// The last class has 32 groups of up to seven entries.
+			if ok != (had || len(want) < 224) {
 				t.Fatalf("Set(%d) = %v with %d entries", k, ok, len(want))
 			}
 			if ok {

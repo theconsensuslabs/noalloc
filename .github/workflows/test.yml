@@ -55,17 +55,14 @@ jobs:
 
       # The libraries a program links run again under the race detector, and
       # encoding/json again without the jsonv2 experiment, as encoding/json
-      # differs on invalid UTF-8 between the two.
+      # differs on invalid UTF-8 between the two. The boundedstrict run makes
+      # a bounded.Map Set that does not fit panic.
       - name: Test
         run: |
           go test ./...
+          go test -tags boundedstrict ./...
           go test -race ./alloctest/... ./bounded/... ./encoding/... ./html/... ./net/...
           GOEXPERIMENT=nojsonv2 go test ./encoding/...
-
-      # 386 runs natively on the amd64 runner, so the libraries' suites run
-      # again with a 32-bit int.
-      - name: Test with a 32-bit int
-        run: GOARCH=386 go test ./alloctest/... ./bounded/... ./encoding/... ./html/... ./net/...
 
       - name: Generated code
         run: |

@@ -1,0 +1,26 @@
+# Functions that allocate, each with a replacement that does not, as
+# "function: replacement", both as SSA names them. A baseline line whose
+# reason is exactly "calls <function>" names its replacement. Text after #
+# is a comment. Each replacement allocates nothing, as noalloc checks it,
+# and writes the same bytes as the function it replaces.
+
+strconv.Itoa: strconv.AppendInt
+strconv.FormatInt: strconv.AppendInt
+strconv.FormatUint: strconv.AppendUint
+strconv.FormatFloat: strconv.AppendFloat
+strconv.Quote: strconv.AppendQuote
+encoding/hex.EncodeToString: encoding/hex.AppendEncode
+(*encoding/base64.Encoding).EncodeToString: (*encoding/base64.Encoding).AppendEncode
+net/url.QueryEscape: github.com/theconsensuslabs/noalloc/net/url.AppendQueryEscaped
+
+# fmt.Errorf is left out: a failure that ends the root's call may allocate.
+fmt.Sprintf: github.com/theconsensuslabs/noalloc/fmt.Appendf
+fmt.Sprint: github.com/theconsensuslabs/noalloc/fmt.Append
+fmt.Sprintln: github.com/theconsensuslabs/noalloc/fmt.Appendln
+fmt.Appendf: github.com/theconsensuslabs/noalloc/fmt.Appendf
+fmt.Append: github.com/theconsensuslabs/noalloc/fmt.Append
+fmt.Appendln: github.com/theconsensuslabs/noalloc/fmt.Appendln
+fmt.Fprintf: github.com/theconsensuslabs/noalloc/fmt.Appendf
+fmt.Fprint: github.com/theconsensuslabs/noalloc/fmt.Append
+fmt.Fprintln: github.com/theconsensuslabs/noalloc/fmt.Appendln
+

@@ -84,7 +84,7 @@ func TestHasPointers(t *testing.T) {
 			a int
 			b map[int]int
 		}](), true},
-		{reflect.TypeFor[[2]struct{ f func() }](), true}, {reflect.TypeFor[slot[uint32, struct{}]](), false},
+		{reflect.TypeFor[[2]struct{ f func() }](), true}, {reflect.TypeFor[group[uint32, struct{}]](), false},
 	} {
 		if got := hasPointers(c.t); got != c.want {
 			t.Errorf("hasPointers(%v) = %v, want %v", c.t, got, c.want)
@@ -207,11 +207,12 @@ func TestABufAndAMapBorrowOneChunk(t *testing.T) {
 		t.Errorf("a Buf from the region holds %q", b.Bytes())
 	}
 	var m Map[string, int]
-	if !m.ResetFrom(&r, maps) || m.Limit() != 4 {
+	// One group of eight entries, filled to seven.
+	if !m.ResetFrom(&r, maps) || m.Limit() != 7 {
 		t.Fatalf("a Map from the region: limit %d", m.Limit())
 	}
-	for i, k := range []string{"a", "b", "c", "d", "e"} {
-		if ok := m.Set(k, i); ok != (i < 4) {
+	for i, k := range []string{"a", "b", "c", "d", "e", "f", "g", "h"} {
+		if ok := m.TrySet(k, i); ok != (i < 7) {
 			t.Errorf("Set(%q) = %v", k, ok)
 		}
 	}
@@ -220,7 +221,7 @@ func TestABufAndAMapBorrowOneChunk(t *testing.T) {
 		t.Error("a Buf from an empty pool has memory")
 	}
 	var m2 Map[string, int]
-	if m2.ResetFrom(&r, maps) || m2.Set("a", 1) {
+	if m2.ResetFrom(&r, maps) || m2.TrySet("a", 1) {
 		t.Error("a Map from an empty pool holds an entry")
 	}
 	r.Release()
@@ -674,7 +675,7 @@ func TestEveryChunkIsFreeOrHeldOnce(t *testing.T) {
 			if ms[i].Limit() == 0 {
 				ms[i].Grow(&regions[i], maps)
 			}
-			ms[i].Set(rng.IntN(100), i)
+			ms[i].TrySet(rng.IntN(100), i)
 		},
 	}
 	rng := rand.New(rand.NewPCG(1, 2))

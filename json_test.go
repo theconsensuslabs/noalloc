@@ -40,7 +40,7 @@ var jsonRuntimeExemptions = []string{
 }
 
 // markedRoots are the functions files of package pkg in dir mark
-// //noalloc:root or //noalloc:append, as SSA names them, and of those the
+// //noalloc:root, //noalloc:append, or //noalloc:bounded, as SSA names them, and of those the
 // generic ones, which are checked through their instances.
 func markedRoots(t *testing.T, dir, pkg string, files []string) (roots, generic []string) {
 	fset := token.NewFileSet()
@@ -52,7 +52,7 @@ func markedRoots(t *testing.T, dir, pkg string, files []string) (roots, generic 
 		for _, d := range f.Decls {
 			fn, ok := d.(*ast.FuncDecl)
 			if !ok || fn.Doc == nil || !slices.ContainsFunc(fn.Doc.List, func(c *ast.Comment) bool {
-				return c.Text == "//noalloc:root" || c.Text == "//noalloc:append"
+				return c.Text == "//noalloc:root" || c.Text == "//noalloc:append" || c.Text == "//noalloc:bounded"
 			}) {
 				continue
 			}

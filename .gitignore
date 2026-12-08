@@ -1,0 +1,4 @@
+# Binaries go build leaves in each command directory.
+/cmd/boundedmaps/boundedmaps
+/cmd/jsongen/jsongen
+/cmd/noalloc/noalloc

@@ -51,11 +51,13 @@ func run(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintln(stderr, "usage: noalloc [flags] [packages]")
 		fs.PrintDefaults()
 	}
-	var scratch, allow, source list
+	var scratch, allow, source, equivalents list
 	dir := fs.String("C", ".", "run in `dir`, which relative paths are read from")
 	fs.Var(&scratch, "scratch", "a `type` whose slice and map fields are reused memory, as pkg/path.Name (repeatable)")
 	fs.Var(&allow, "allow", "a `file` of functions outside the module to take to allocate nothing, each as \"kind: function\", added to the built-in list (repeatable)")
 	fs.Var(&source, "source", "an import path `prefix` of packages to check from source as the module is, such as noalloc's bounded (repeatable)")
+	fs.Var(&equivalents, "equivalents", "a `file` of functions that allocate, each with a replacement that does not, as \"function: replacement\", added to the built-in list (repeatable)")
+	requireEquivalents := fs.Bool("require-equivalents", false, "fail every line and exemption that calls a function with a replacement, listed or not")
 	baseline := fs.String("baseline", "", "hold findings to the allocations listed in `file`")
 	exemptions := fs.String("exemptions", "", "hold //noalloc:exempt comments to the list in `file`")
 	kinds := fs.String("kinds", "", "comma-separated `words` an exemption's reason must start with, before a colon")
@@ -102,6 +104,19 @@ func run(args []string, stdout, stderr io.Writer) int {
 		}
 		allowed = append(allowed, strings.Split(string(b), "\n")...)
 	}
+	uses := strings.Split(noalloc.Equivalents, "\n")
+	for _, f := range equivalents {
+		b, err := os.ReadFile(in(*dir, f))
+		if err != nil {
+			fmt.Fprintf(stderr, "noalloc: %v\n", err)
+			return 2
+		}
+		uses = append(uses, strings.Split(string(b), "\n")...)
+	}
+	if _, err := noalloc.ParseEquivalents(uses); err != nil {
+		fmt.Fprintf(stderr, "noalloc: %v\n", err)
+		return 2
+	}
 	patterns := fs.Args()
 	if len(patterns) == 0 {
 		patterns = []string{"./..."}
@@ -116,7 +131,8 @@ func run(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprint(stdout, noalloc.Report(res))
 	}
 
-	r := noalloc.Ratchet{Header: baselineHeader, Exemptions: *exemptions, ExemptionsHeader: exemptionsHeader, Kinds: split(*kinds)}
+	r := noalloc.Ratchet{Header: baselineHeader, Exemptions: *exemptions, ExemptionsHeader: exemptionsHeader, Kinds: split(*kinds),
+		Equivalents: uses, RequireEquivalents: *requireEquivalents}
 	if *start {
 		if err := startBaseline(&r, res, *baseline); err != nil {
 			fmt.Fprintf(stderr, "noalloc: %v\n", err)
@@ -146,7 +162,7 @@ func run(args []string, stdout, stderr io.Writer) int {
 	}
 	for _, b := range d.Baselines {
 		for _, l := range b.Added {
-			fmt.Fprintf(stdout, "%s:%d: %s: %s\n", l.File, l.Number, l.Func, l.Reason)
+			fmt.Fprintf(stdout, "%s:%d: %s: %s%s\n", l.File, l.Number, l.Func, l.Reason, useNote(l))
 			failed = true
 		}
 	}
@@ -168,7 +184,7 @@ func run(args []string, stdout, stderr io.Writer) int {
 	} else {
 		for _, b := range d.Baselines {
 			for _, l := range b.Stale {
-				fmt.Fprintf(stdout, "%s: no longer allocates: %s\n", b.File, l)
+				fmt.Fprintf(stdout, "%s: no longer allocates: %s%s\n", b.File, l, useNote(l))
 				failed = true
 			}
 		}
@@ -181,6 +197,15 @@ func run(args []string, stdout, stderr io.Writer) int {
 		}
 	}
 
+	for _, l := range d.Replaceable {
+		fmt.Fprintf(stdout, "%s:%d: %s: %s%s\n", l.File, l.Number, l.Func, l.Reason, useNote(l))
+		failed = true
+	}
+	for _, e := range d.ReplaceableExemptions {
+		fmt.Fprintf(stdout, "%s:%d: //noalloc:exempt %s: covers a call with a replacement that does not allocate: %s\n",
+			e.File, e.Line, e.Reason, strings.Join(e.Covers, "; "))
+		failed = true
+	}
 	for _, e := range d.Unkinded {
 		fmt.Fprintf(stdout, "%s:%d: //noalloc:exempt %s: the reason must start with one of %s and a colon\n", e.File, e.Line, e.Reason, *kinds)
 		failed = true
@@ -284,4 +309,12 @@ func btoi(b bool) int {
 		return 1
 	}
 	return 0
+}
+
+// useNote names the replacement for what l calls, if it has one.
+func useNote(l noalloc.Line) string {
+	if l.Use == "" {
+		return ""
+	}
+	return "; use " + l.Use
 }

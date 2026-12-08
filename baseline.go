@@ -2,6 +2,7 @@ package noalloc
 
 import (
 	"cmp"
+	_ "embed"
 	"errors"
 	"fmt"
 	"os"
@@ -24,6 +25,9 @@ type Line struct {
 	Owner, File, Func, Reason, Source string
 	// Number is the line Check found it on. A baseline does not record it.
 	Number int
+	// Use is the replacement Ratchet.Equivalents names for the function the
+	// line calls, if any. A baseline does not record it.
+	Use string
 }
 
 // Key is the line as a baseline matches it.
@@ -65,6 +69,75 @@ type Ratchet struct {
 	// Kinds are the words an exemption's reason must start with, before a
 	// colon; nil allows any reason.
 	Kinds []string
+	// Equivalents are lines in the form of the Equivalents list, which name a
+	// replacement that does not allocate for a function that does. A line
+	// that calls one names its replacement as Use, and a reworded statement
+	// that still calls it is added rather than restated, so editing the
+	// statement means switching to the replacement.
+	Equivalents []string
+	// RequireEquivalents fails every line and exemption that calls a function
+	// Equivalents names, listed or not.
+	RequireEquivalents bool
+
+	uses map[string]string
+}
+
+// Equivalents is the list checked in beside this file of functions that
+// allocate, each with a replacement that does not. Each line is "function:
+// replacement", both as SSA names them. Text after # is a comment.
+//
+//go:embed equivalents.txt
+var Equivalents string
+
+// ParseEquivalents reads lines in the form of the Equivalents list into a map
+// from each function to its replacement. A function given two replacements
+// is an error.
+func ParseEquivalents(lines []string) (map[string]string, error) {
+	out := map[string]string{}
+	var bad []string
+	for _, l := range lines {
+		if i := strings.Index(l, "#"); i >= 0 {
+			l = l[:i]
+		}
+		l = strings.TrimSpace(l)
+		if l == "" {
+			continue
+		}
+		fn, use, ok := strings.Cut(l, ": ")
+		fn, use = strings.TrimSpace(fn), strings.TrimSpace(use)
+		if !ok || fn == "" || use == "" || strings.Contains(fn, " ") || strings.Contains(use, " ") {
+			bad = append(bad, l)
+			continue
+		}
+		if was, dup := out[fn]; dup && was != use {
+			bad = append(bad, l+" (also "+was+")")
+			continue
+		}
+		out[fn] = use
+	}
+	if len(bad) > 0 {
+		return nil, fmt.Errorf("an equivalents line names a function and its replacement, as \"function: replacement\": %s", strings.Join(bad, "; "))
+	}
+	return out, nil
+}
+
+// use is the replacement for the function reason says a line calls, or "".
+func (r *Ratchet) use(reason string) string {
+	fn, ok := strings.CutPrefix(reason, "calls ")
+	if !ok || r.uses == nil {
+		return ""
+	}
+	return r.uses[fn]
+}
+
+// parseEquivalents reads Equivalents once.
+func (r *Ratchet) parseEquivalents() error {
+	if r.uses != nil || r.Equivalents == nil {
+		return nil
+	}
+	uses, err := ParseEquivalents(r.Equivalents)
+	r.uses = uses
+	return err
 }
 
 // Drift is how what Check found differs from the checked-in lists.
@@ -82,6 +155,11 @@ type Drift struct {
 	Unlisted, Gone []string
 	Unkinded       []Exemption
 	Empty          []Exemption
+	// Replaceable are the lines found that call a function Equivalents
+	// names, and ReplaceableExemptions the exemptions that cover such a
+	// call, each held only under RequireEquivalents.
+	Replaceable           []Line
+	ReplaceableExemptions []Exemption
 }
 
 // BaselineDrift is how one baseline differs from what Check found.
@@ -134,7 +212,8 @@ func (d *Drift) Clean() bool {
 			return false
 		}
 	}
-	return len(d.Moves) == 0 && len(d.Unlisted) == 0 && len(d.Gone) == 0 && len(d.Unkinded) == 0 && len(d.Empty) == 0
+	return len(d.Moves) == 0 && len(d.Unlisted) == 0 && len(d.Gone) == 0 && len(d.Unkinded) == 0 && len(d.Empty) == 0 &&
+		len(d.Replaceable) == 0 && len(d.ReplaceableExemptions) == 0
 }
 
 // Lines are the findings of group's roots, a line for each reason.
@@ -149,7 +228,7 @@ func (r *Ratchet) Lines(res *Result, group string) []Line {
 			fn = r.Name(fn)
 		}
 		for _, reason := range f.Reasons {
-			l := Line{File: f.File, Func: fn, Reason: reason, Source: f.Source, Number: f.Line}
+			l := Line{File: f.File, Func: fn, Reason: reason, Source: f.Source, Number: f.Line, Use: r.use(reason)}
 			if r.Owner != nil {
 				l.Owner = r.Owner(f.File)
 			}
@@ -161,6 +240,9 @@ func (r *Ratchet) Lines(res *Result, group string) []Line {
 
 // Compare reads the lists and returns how res differs from them.
 func (r *Ratchet) Compare(res *Result) (*Drift, error) {
+	if err := r.parseEquivalents(); err != nil {
+		return nil, err
+	}
 	d := &Drift{Baselines: make([]BaselineDrift, len(r.Baselines))}
 	added, stale := make([][]Line, len(r.Baselines)), make([][]Line, len(r.Baselines))
 	for i, b := range r.Baselines {
@@ -169,7 +251,15 @@ func (r *Ratchet) Compare(res *Result) (*Drift, error) {
 			return nil, err
 		}
 		d.Baselines[i] = BaselineDrift{File: b.File, Listed: listed}
-		added[i], stale[i] = diffLines(r.Lines(res, b.Group), listed)
+		found := r.Lines(res, b.Group)
+		added[i], stale[i] = diffLines(found, listed)
+		if r.RequireEquivalents {
+			for _, l := range found {
+				if l.Use != "" {
+					d.Replaceable = append(d.Replaceable, l)
+				}
+			}
+		}
 	}
 	d.Moves = moves(added, stale)
 	for _, p := range restated(added, stale) {
@@ -191,6 +281,12 @@ func (r *Ratchet) Compare(res *Result) (*Drift, error) {
 		}
 		if e.Reached && len(e.Covers) == 0 && !e.InSource {
 			d.Empty = append(d.Empty, e)
+		}
+		if r.RequireEquivalents && slices.ContainsFunc(e.Covers, func(c string) bool {
+			i := strings.Index(c, ": calls ")
+			return i >= 0 && r.use(c[i+2:]) != ""
+		}) {
+			d.ReplaceableExemptions = append(d.ReplaceableExemptions, e)
 		}
 	}
 	if r.Exemptions == "" {
@@ -319,7 +415,7 @@ func (r *Ratchet) readBaseline(path string) ([]Line, error) {
 		if r.Owner == nil {
 			f = append([]string{""}, f...)
 		}
-		out = append(out, Line{Owner: f[0], File: f[1], Func: f[2], Reason: f[3], Source: f[4]})
+		out = append(out, Line{Owner: f[0], File: f[1], Func: f[2], Reason: f[3], Source: f[4], Use: r.use(f[3])})
 	}
 	return out, nil
 }
@@ -453,6 +549,11 @@ func restated(added, stale [][]Line) []restatedPair {
 		cost := func(i, j int) (pairCost, bool) {
 			pairChecks.Add(1)
 			n, o := news[i], olds[j]
+			if n.l.Use != "" {
+				// A new statement that still calls a function with a
+				// replacement uses the replacement instead.
+				return pairCost{}, false
+			}
 			if o.l.Reason != n.l.Reason && (o.l.Source != n.l.Source || !retyped(o.l.Reason, n.l.Reason)) {
 				return pairCost{}, false
 			}

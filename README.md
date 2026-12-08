@@ -52,6 +52,10 @@ first-use setup, which the caveats below cover.
   noalloc treats them as reused memory.
 - `//noalloc:append` marks a function that works like `append`, so a call to
   it is judged like a call to `append`.
+- `//noalloc:bounded` marks a function that works like `append` but never
+  grows its first argument past that argument's capacity, so a call to it
+  allocates nothing to grow it. Unlike the other directives, it counts in
+  code outside your module too.
 
 Reused memory is memory kept between requests, such as a buffer in a
 long-lived struct. An append to it is only allowed after a comparison proves
@@ -160,20 +164,23 @@ fmt.Println(s.Items(), s.Cap()) // [0 1 2 3 4 5 6 7 8 9] 16
 ### Map
 
 A `Map` holds up to the number of entries you reset it for. A new key past
-that isn't added, but you can still update the keys it has:
+that isn't added, but you can still update the keys it has. `TrySet` reports
+whether a key fit. `Set` does too, except that built with `-tags
+boundedstrict` a key that doesn't fit panics, so a test run with the tag
+fails when it outgrows the bound:
 
 ```go
 var m bounded.Map[string, int]
 m.Reset(2)
 m.Set("a", 1)
 m.Set("b", 2)
-fmt.Println(m.Set("c", 3), m.Full()) // false true
+fmt.Println(m.TrySet("c", 3), m.Full()) // false true
 
 v, ok := m.Get("a")
 fmt.Println(v, ok, m.Len()) // 1 true 2
 ```
 
-With `Grow` it starts small and can move to larger pools of slots as it fills:
+With `Grow` it starts small and can move to larger pools of groups as it fills:
 
 ```go
 maps := bounded.NewMapClasses(bounded.NewMapPool[string, int](4, 8), bounded.NewMapPool[string, int](64, 8))
@@ -186,8 +193,40 @@ m.Grow(&r, maps)
 for i := range 20 {
 	m.Set(strconv.Itoa(i), i)
 }
-fmt.Println(m.Len(), m.Limit()) // 20 64
+fmt.Println(m.Len(), m.Limit()) // 20 112
 ```
+
+### FreeList
+
+A `FreeList` keeps up to a fixed number of whole values for reuse, such as an
+encoder with the memory it has grown. A `sync.Pool` empties itself on every
+garbage collection, so the next `Get` builds a new value; a `FreeList` keeps
+what it holds. `Get` reports a miss when it holds none, and the caller makes
+its own value, so a caller makes one only while more are in use at once than
+the list keeps. A kept value's `Fits` method states how large it may grow, and
+`Put` drops one that grew past it, so one large use leaves nothing large
+behind. Here `builder` is a `strings.Builder` whose `Fits` holds it to 4 KB:
+
+```go
+made := 0
+encoders := bounded.NewFreeList[*builder](2)
+get := func() *builder {
+	if e, ok := encoders.Get(); ok {
+		return e
+	}
+	made++
+	return new(builder)
+}
+a, b, c := get(), get(), get()
+encoders.Put(a)
+encoders.Put(b)
+encoders.Put(c) // dropped: the list keeps 2
+get()
+fmt.Println(made, encoders.Kept()) // 3 1
+```
+
+Use a `Pool` for memory a `Region` borrows and gives back zeroed, and a
+`FreeList` for values whose state is worth keeping.
 
 ### Pool and Region
 
@@ -352,6 +391,21 @@ parse or execute templates, or escape CSS, JavaScript strings, comments, or
 `srcset`. [net/url](net/url) has an append version of `url.QueryEscape`.
 Each writes the bytes its standard library counterpart returns, and
 allocates only when the slice you pass must grow.
+
+## Formatting
+
+[fmt](fmt) formats printf-style without boxing its arguments: each is built
+by a typed constructor, so nothing is converted to an interface.
+
+```go
+b = fmt.Appendf(b[:0], "%s: %d rows, %v", fmt.S(slug), fmt.I(n), fmt.E(err))
+```
+
+`Appendf`, `Append`, and `Appendln` append what the standard library's
+functions of those names append for the same values, and allocate only when
+the slice you pass must grow. The `Bounded` forms write only within its
+capacity and report whether they cut the text. The package
+comment of fmt lists the verbs and flags it supports.
 
 ## Common mistakes
 
@@ -558,7 +612,7 @@ toolchain go1.27.0
 
 ### What noalloc trusts
 
-noalloc trusts its allowlist, `//noalloc:fixed`, and every exemption without
+noalloc trusts its allowlist, `//noalloc:fixed`, `//noalloc:bounded`, and every exemption without
 verifying them. The allowlist is a built-in [list](allow.txt) plus the files
 you pass with `-allow`, and it only overrides what noalloc works out: each line
 names a function and why it can be taken to allocate nothing even though its
@@ -750,6 +804,36 @@ any other result, such as a message, looks swallowed, and its failure is
 reported. A function that calls itself directly counts as called again, but
 mutual recursion does not.
 
+A function that runs once in the root's call may also allocate on a branch
+taken when an error is not nil, if the branch ends the function, as a handler
+does when it logs a failure and replies with an error status:
+
+```go
+if err != nil {
+	log.Printf("lookup %s: %v", id, err) // noalloc allows this
+	http.Error(w, "Server error", http.StatusInternalServerError)
+	return
+}
+```
+
+The branch is checked when it rejoins the normal path, runs in a loop, or has
+a loop of its own.
+
+A failure's calls into your module are followed, whatever shape the failure
+takes, and so are functions it hands to code outside your module, which can
+call them any number of times. A function only failures call, off a loop,
+runs once in the root's call, so it may allocate too, except in a loop of its
+own. One that can call itself again, directly or through other functions, is
+checked like any other, since it could run once for each item of the
+request's input:
+
+```go
+if err != nil {
+	logEach(items) // logEach's loop of log.Printf is reported
+	return 0, err
+}
+```
+
 `errors.Is` with a sentinel of your module counts as a test against that
 sentinel only when nothing the call can run wraps an error, because a dropped
 error that wraps the sentinel would be made again on every iteration. Wrapping
@@ -806,17 +890,36 @@ you've since removed until you run `-prune`. To review new exemptions in code
 review, keep a list of them: `-exemptions file -write-exemptions` writes it,
 and `-exemptions file` fails when the code and the list disagree.
 
+noalloc has a built-in list, `equivalents.txt`, of functions that allocate
+and a replacement for each that does not, such as `strconv.Itoa` and
+`strconv.AppendInt`, or `fmt.Sprintf` and noalloc's `fmt.Appendf`. A line
+that calls one of them names its replacement. When you edit such a line and
+it still calls the function, it counts as a new allocation, not a reworded
+one, so `-restate` won't keep the call. `-equivalents file` adds your own
+lines, as `function: replacement`. `-require-equivalents` fails every line
+and exemption that calls a listed function, including baselined ones, for
+when a baseline has none left.
+
 ## Performance
 
-bounded's `Pool` and `Map` are slower than `sync.Pool` and Go's `map`, in
-exchange for a bounded memory footprint. These are medians of six runs, at a
-load average between 3.5 and 11:
+bounded's `Pool` is slower than `sync.Pool`, in exchange for a bounded memory
+footprint, and its `Map` is about as fast as Go's `map`. The `Pool` and `Vec`
+rows are medians of six runs, at a load average between 3.5 and 11. The `Map`
+rows are per key, for 1,024 keys, and are medians of eight runs at a load
+average between 15 and 20, with the range in parentheses. Each run timed the
+`Map` before the `map`. At that load the ranges overlap, so the rows show the
+two maps cannot be told apart, not which is faster:
 
 | Operation | Go | bounded |
 |---|---|---|
 | Borrow and return a 16 KB buffer | 8.0 ns (`sync.Pool`) | 15.0 ns |
 | The same on 10 cores at once, per borrow | 1.5 ns (`sync.Pool`) | 3.1 ns |
-| 1,024 sets and gets | 12.0 µs (`map`) | 17.3 µs (`Map`) |
+| Set a `uint64` key | 21.5 ns (16.2 to 42.5) | 20.5 ns (16.2 to 33.6) |
+| Get a `uint64` key it holds | 13.6 ns (10.7 to 19.6) | 12.1 ns (8.3 to 21.4) |
+| Get a `uint64` key it lacks | 15.4 ns (12.9 to 23.4) | 11.0 ns (7.0 to 27.2) |
+| Set a 27-byte string key | 27.0 ns (19.8 to 71.9) | 27.3 ns (19.9 to 54.1) |
+| Get a 27-byte string key it holds | 23.8 ns (21.1 to 36.3) | 18.5 ns (14.7 to 29.0) |
+| Get a 27-byte string key it lacks | 19.5 ns (14.3 to 37.4) | 18.4 ns (12.9 to 26.2) |
 | Read 4,096 ints | 4.8 µs (slice) | 4.0 µs (`Vec.At`), 4.8 µs (`Vec.Chunks`) |
 
 These numbers come from an Apple M4 with 10 cores and Go 1.27.0 while other
@@ -841,12 +944,26 @@ To repeat these comparisons, run `go test -bench .` in `bounded`.
 - [Zig](https://ziglang.org/documentation/master/#Choosing-an-Allocator)
   passes an allocator to every function that allocates.
 
+bounded's `Map` builds on these:
+
+- [Abseil's Swiss tables](https://abseil.io/about/design/swisstables): groups
+  of entries with a control byte each, matched several at a time.
+- [Go's runtime map](https://go.dev/blog/swisstable): the arm64 byte match,
+  the group layout, and triangular probing.
+- [Folly's F14](https://github.com/facebook/folly/blob/main/folly/container/F14.md):
+  counts of the keys that passed each full group, in place of tombstones.
+- [wyhash](https://github.com/wangyi-fudan/wyhash), by Wang Yi: the hash of
+  integer, pointer, and string keys, the last adapted from Go's
+  `runtime/hash64.go`.
+
 ## License
 
 MIT. See [LICENSE](LICENSE). Code adapted from Go's source keeps Go's BSD
 license, in the `GO_LICENSE` or `LICENSE` beside it:
 [cmd/jsongen](cmd/jsongen), [html/template](html/template),
-[net/url](net/url), and [encoding/json](encoding/json), whose
+[net/url](net/url), [fmt](fmt), the string hash and byte match in
+[bounded](bounded/map.go), and
+[encoding/json](encoding/json), whose
 [internal/strconv](encoding/json/internal/strconv) is a copy of Go's own.
 [encoding/json/testdata/JSONTestSuite](encoding/json/testdata/JSONTestSuite)
 is Nicolas Seriot's JSONTestSuite, under the MIT license in its directory.

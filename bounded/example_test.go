@@ -86,7 +86,7 @@ func ExampleMap() {
 	m.Reset(2)
 	m.Set("a", 1)
 	m.Set("b", 2)
-	fmt.Println(m.Set("c", 3), m.Full())
+	fmt.Println(m.TrySet("c", 3), m.Full())
 
 	v, ok := m.Get("a")
 	fmt.Println(v, ok, m.Len())
@@ -108,7 +108,7 @@ func ExampleMap_Grow() {
 	}
 	fmt.Println(m.Len(), m.Limit())
 	// Output:
-	// 20 64
+	// 20 112
 }
 
 func ExamplePool() {
@@ -117,15 +117,41 @@ func ExamplePool() {
 	a.Reset(4 << 10)
 	b.Reset(4 << 10)
 
-	fmt.Println(bounded.Take(&a, pool) != nil, bounded.Take(&a, pool) != nil, bounded.Take(&b, pool) == nil)
+	bounded.Take(&a, pool) // a gets the first chunk
+	bounded.Take(&a, pool) // and the second
+	bounded.Take(&b, pool) // nil: the pool is empty
 	a.Release()
-	fmt.Println(bounded.Take(&b, pool) != nil, pool.Free())
+	bounded.Take(&b, pool) // b gets one of a's
 	b.Release()
 
 	st := pool.Stats()
 	fmt.Println(st.Lent, st.Empty)
 	// Output:
-	// true true true
-	// true 1
+	// 3 1
+}
+
+// builder is a strings.Builder a FreeList keeps while it has grown no
+// larger than 4 KB.
+type builder struct{ strings.Builder }
+
+func (b *builder) Fits() bool { return b.Cap() <= 4<<10 }
+
+func ExampleFreeList() {
+	made := 0
+	encoders := bounded.NewFreeList[*builder](2)
+	get := func() *builder {
+		if e, ok := encoders.Get(); ok {
+			return e
+		}
+		made++
+		return new(builder)
+	}
+	a, b, c := get(), get(), get()
+	encoders.Put(a)
+	encoders.Put(b)
+	encoders.Put(c) // dropped: the list keeps 2
+	get()
+	fmt.Println(made, encoders.Kept())
+	// Output:
 	// 3 1
 }

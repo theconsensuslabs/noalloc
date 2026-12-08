@@ -1,0 +1,5 @@
+go test fuzz v1
+string("%A%A%#\xe1")
+string("0")
+int64(120)
+float64(45)

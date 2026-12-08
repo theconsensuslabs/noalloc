@@ -17,6 +17,11 @@
 // result, allocating only to grow it. Its appends to that argument are
 // allowed, and each call of it is judged as a call of append is.
 //
+// A function marked //noalloc:bounded is one marked //noalloc:append that
+// never grows its first argument past its capacity, as its own tests show:
+// a call of it, from the module or from a module that calls it, allocates
+// nothing to grow what it appends to.
+//
 // A type marked //noalloc:fixed holds memory its methods never grow, as its
 // own tests show: the slices in its fields are reused memory wherever the
 // pointer to it came from.
@@ -266,7 +271,7 @@ func Check(cfg Config) (*Result, error) {
 		return nil, err
 	}
 	c := &checker{cfg: cfg, prog: prog, fset: prog.Fset, allow: allow,
-		exempt: map[string]map[int]bool{}, lines: map[string][]string{}, appends: map[*ssa.Function]bool{},
+		exempt: map[string]map[int]bool{}, lines: map[string][]string{}, appends: map[*ssa.Function]bool{}, bounded: map[*ssa.Function]bool{}, wrapsModule: map[*ssa.Function]bool{},
 		fixed: map[types.Type]bool{}, marks: map[*ast.Comment]bool{}, lineState: map[string]map[int]uint8{},
 		moduleFiles: map[string]bool{}, inlinedBodies: map[*ssa.Function]bool{}}
 	c.impls, c.open = map[string][]*ssa.Function{}, map[ssa.CallInstruction]bool{}
@@ -298,7 +303,7 @@ func Check(cfg Config) (*Result, error) {
 		return nil, fmt.Errorf("no //noalloc:root function in %v", cfg.Patterns)
 	}
 	if len(c.misshapen) > 0 {
-		return nil, fmt.Errorf("marked //noalloc:append but not taking a slice first and returning it first: %s", strings.Join(c.misshapen, ", "))
+		return nil, fmt.Errorf("marked //noalloc:append or //noalloc:bounded but not taking a slice first and returning it first: %s", strings.Join(c.misshapen, ", "))
 	}
 	c.scratch = c.scratchTypes()
 
@@ -586,6 +591,11 @@ type checker struct {
 	// misshapen the marked ones not shaped like append.
 	appends   map[*ssa.Function]bool
 	misshapen []string
+	// bounded holds those of appends marked //noalloc:bounded.
+	bounded map[*ssa.Function]bool
+	// wrapsModule holds wrapsOurs's answer for each wrapper it was asked
+	// about.
+	wrapsModule map[*ssa.Function]bool
 	// fixed holds the module's types marked //noalloc:fixed.
 	fixed map[types.Type]bool
 	// lineState holds how each line of a reached function is checked, by
@@ -620,6 +630,12 @@ type checker struct {
 	// end the root's call, and so may allocate: the strictest of every way
 	// reach came to it.
 	failing map[*ssa.Function]failures
+	// inArm holds the functions reach came to only from a failure's blocks,
+	// off any loop: each runs at most once in a root's call, so only what it
+	// does in a loop can grow with the input.
+	inArm map[*ssa.Function]bool
+	// cycles finds the functions recursive reports.
+	cycles *cycleFinder
 	// roots holds every group's roots, whose failures end their own call
 	// however else reach comes to them.
 	roots map[*ssa.Function]bool
@@ -710,6 +726,27 @@ func (c *checker) ownPackage(path string) bool {
 	return c.inModule(path)
 }
 
+// wrapsOurs reports whether fn is a wrapper SSA made for a function of the
+// module, such as a method value of one of its methods.
+// Each answer is kept, and a wrapper reached again while its own answer is
+// being worked out counts as not, so a cycle of wrappers ends.
+func (c *checker) wrapsOurs(fn *ssa.Function) bool {
+	if !wrapper(fn) {
+		return false
+	}
+	if known, ok := c.wrapsModule[fn]; ok {
+		return known
+	}
+	c.wrapsModule[fn] = false
+	for _, e := range c.edges(fn) {
+		if f := e.Callee.Func; c.ours(f) || c.wrapsOurs(f) {
+			c.wrapsModule[fn] = true
+			break
+		}
+	}
+	return c.wrapsModule[fn]
+}
+
 // wrapper reports whether fn is a function SSA made up, such as a bound
 // method or a promoted method's wrapper, rather than one from source; an
 // instance of a generic function counts as its source, and so does the body
@@ -769,7 +806,7 @@ func (c *checker) scanFile(p *packages.Package, f *ast.File) []*ssa.Function {
 		}
 		for _, cm := range fd.Doc.List {
 			mark := strings.TrimSpace(cm.Text)
-			if mark != "//noalloc:root" && mark != "//noalloc:append" {
+			if mark != "//noalloc:root" && mark != "//noalloc:append" && mark != "//noalloc:bounded" {
 				continue
 			}
 			obj, ok := p.TypesInfo.Defs[fd.Name].(*types.Func)
@@ -782,11 +819,12 @@ func (c *checker) scanFile(p *packages.Package, f *ast.File) []*ssa.Function {
 			}
 			c.marks[cm] = true
 			roots = append(roots, fn)
-			if mark == "//noalloc:append" {
+			if mark != "//noalloc:root" {
 				if !appendShaped(obj) {
 					c.misshapen = append(c.misshapen, c.fset.Position(fd.Pos()).String()+": "+fd.Name.Name)
 				}
 				c.appends[fn] = true
+				c.bounded[fn] = mark == "//noalloc:bounded"
 			}
 		}
 	}
@@ -982,6 +1020,15 @@ func (c *checker) appendRoot(fn *ssa.Function) bool {
 	return c.appends[fn]
 }
 
+// boundedRoot reports whether fn, or the generic function it instantiates,
+// is marked //noalloc:bounded.
+func (c *checker) boundedRoot(fn *ssa.Function) bool {
+	if o := fn.Origin(); o != nil {
+		fn = o
+	}
+	return c.bounded[fn]
+}
+
 // appendedTo is the slice a call of a function shaped like append appends
 // to: its first argument, after the receiver of a method.
 func appendedTo(cm *ssa.CallCommon, callee *ssa.Function) ssa.Value {
@@ -1159,9 +1206,9 @@ func groupRoots(groups []Group, roots []*ssa.Function) []rootGroup {
 }
 
 // reach walks the call graph from each group's roots in turn, so a function
-// belongs to the first group that reaches it. It follows calls only from
-// blocks a module function runs on its normal path and from lines that are
-// not exempt. Functions outside the module have no bodies, so a call out of
+// belongs to the first group that reaches it. It follows calls from blocks a
+// module function runs on its normal path, and calls into the module from
+// its failures' blocks, on lines that are not exempt. Functions outside the module have no bodies, so a call out of
 // it also reaches what it hands over: a module function or closure, or the
 // module methods of a value it boxes. Package sync is the exception: its
 // Once and OnceFunc run their functions once.
@@ -1172,6 +1219,8 @@ func (c *checker) reach(groups []rootGroup) {
 	c.callers = map[*ssa.Function][]ssa.CallInstruction{}
 	c.blocks = map[*ssa.Function]map[*ssa.BasicBlock]bool{}
 	c.failing = map[*ssa.Function]failures{}
+	c.inArm = map[*ssa.Function]bool{}
+	c.cycles = nil
 	c.roots = map[*ssa.Function]bool{}
 	c.carry = map[carryKey]bool{}
 	c.flags = map[carryKey]map[int]bool{}
@@ -2103,34 +2152,124 @@ func (c *checker) walk(queue []*ssa.Function, group string) {
 			}
 		}
 		ours := c.ours(fn)
-		var ok map[*ssa.BasicBlock]bool
+		var ok, lazy map[*ssa.BasicBlock]bool
 		if ours {
 			ok = c.allowedBlocks(fn)
 			c.blocks[fn] = ok
 			if testHookAllowed != nil {
 				testHookAllowed(c, fn, ok)
 			}
+			lazy = map[*ssa.BasicBlock]bool{}
+			for _, b := range lazyInit(fn) {
+				lazy[b] = true
+			}
 		}
 		for _, e := range c.edges(fn) {
-			if ours && (!ok[e.Site.Block()] || c.exemptAt(e.Site.Pos()) && !c.lineOnlyAt(e.Site.Pos())) {
+			callee := e.Callee.Func
+			// A failure's call into the module is followed, so that a loop
+			// in what it calls is still checked.
+			arm := ours && !ok[e.Site.Block()]
+			if arm && lazy[e.Site.Block()] {
 				continue
 			}
-			callee := e.Callee.Func
-			if !slices.Contains(c.sites[e.Site], callee) {
+			if ours && c.exemptAt(e.Site.Pos()) && !c.lineOnlyAt(e.Site.Pos()) {
+				continue
+			}
+			// A failure's call out of the module may allocate, but what it
+			// hands that code, which may call it any number of times, is
+			// checked.
+			out := arm && !c.ours(callee) && !c.wrapsOurs(callee)
+			// What a failure calls off a loop runs once, unless it can call
+			// itself again; a wrapper SSA made passes that on to what it
+			// calls.
+			inArm := (arm && !out && !inLoop(e.Site.Block()) || !ours && c.inArm[fn] && wrapper(fn)) && !c.recursive(callee)
+			if !out && !slices.Contains(c.sites[e.Site], callee) {
 				c.sites[e.Site] = append(c.sites[e.Site], callee)
 				c.callers[callee] = append(c.callers[callee], e.Site)
 			}
 			next, fails, stops := c.callees(fn, e.Site, callee, ok)
+			if out && len(next) > 0 {
+				// Package sync's calls hand over nothing to follow.
+				next, fails, stops = next[1:], fails[1:], stops[1:]
+			}
 			for i, f := range next {
+				if inArm && !c.roots[f] {
+					fails[i] = failOnce
+				}
 				if _, seen := c.parent[f]; !seen {
 					c.parent[f] = fn
 					c.failing[f], c.stops[f] = fails[i], stops[i]
+					c.inArm[f] = inArm && !c.roots[f]
 					queue = append(queue, f)
-				} else if was, ws := c.failuresOf(f), c.stops[f]; was&fails[i] != was || !subset(ws, stops[i]) {
+				} else if was, ws := c.failuresOf(f), c.stops[f]; was&fails[i] != was || !subset(ws, stops[i]) || c.inArm[f] && !inArm {
 					c.failing[f], c.stops[f] = was&fails[i], intersect(ws, stops[i])
+					c.inArm[f] = c.inArm[f] && inArm
 					queue = append(queue, f)
 				}
 			}
+		}
+	}
+}
+
+// recursive reports whether fn can call itself again, directly or through
+// other functions of the module: whether it is in a cycle of the call graph.
+// It finds the cycles through fn once, by Tarjan's algorithm.
+func (c *checker) recursive(fn *ssa.Function) bool {
+	if c.cycles == nil {
+		c.cycles = &cycleFinder{index: map[*ssa.Function]int{}, low: map[*ssa.Function]int{},
+			onStack: map[*ssa.Function]bool{}, inCycle: map[*ssa.Function]bool{}}
+	}
+	t := c.cycles
+	if _, done := t.index[fn]; !done {
+		t.visit(c, fn)
+	}
+	return t.inCycle[fn]
+}
+
+// cycleFinder is Tarjan's algorithm over the module's functions, run from
+// each function recursive asks about that no earlier run reached.
+type cycleFinder struct {
+	next    int
+	index   map[*ssa.Function]int
+	low     map[*ssa.Function]int
+	stack   []*ssa.Function
+	onStack map[*ssa.Function]bool
+	inCycle map[*ssa.Function]bool
+}
+
+func (t *cycleFinder) visit(c *checker, fn *ssa.Function) {
+	t.index[fn], t.low[fn] = t.next, t.next
+	t.next++
+	t.stack = append(t.stack, fn)
+	t.onStack[fn] = true
+	for _, e := range c.edges(fn) {
+		f := e.Callee.Func
+		if !c.ours(f) && !c.wrapsOurs(f) {
+			continue
+		}
+		if f == fn {
+			t.inCycle[fn] = true
+		}
+		if _, seen := t.index[f]; !seen {
+			t.visit(c, f)
+			t.low[fn] = min(t.low[fn], t.low[f])
+		} else if t.onStack[f] {
+			t.low[fn] = min(t.low[fn], t.index[f])
+		}
+	}
+	if t.low[fn] != t.index[fn] {
+		return
+	}
+	i := len(t.stack) - 1
+	for t.stack[i] != fn {
+		i--
+	}
+	scc := t.stack[i:]
+	t.stack = t.stack[:i]
+	for _, f := range scc {
+		t.onStack[f] = false
+		if len(scc) > 1 {
+			t.inCycle[f] = true
 		}
 	}
 }
@@ -2391,7 +2530,9 @@ func (c *checker) path(fn *ssa.Function) []string {
 // allowedBlocks returns fn's blocks that run on its normal path: not lazy
 // first-use setup, and not its failures that end the root's call, as
 // failuresOf has them: blocks that only lead to returning a non-nil error or
-// to a panic, and blocks off any loop that make a new error to report one.
+// to a panic, blocks off any loop that make a new error to report one, in a
+// function that runs once, the branches errorExits returns, and in a function
+// only a failure calls, every block off a loop.
 func (c *checker) allowedBlocks(fn *ssa.Function) map[*ssa.BasicBlock]bool {
 	errIdx := errorResult(fn)
 	fails := c.failuresOf(fn)
@@ -2412,6 +2553,16 @@ func (c *checker) allowedBlocks(fn *ssa.Function) map[*ssa.BasicBlock]bool {
 			if call, ok := in.(*ssa.Call); ok && types.Identical(call.Type(), errorType) && c.newError(call) && c.failureArm(b) {
 				bad[b] = true
 			}
+		}
+	}
+	if fails&failOnce == failOnce {
+		for _, b := range c.errorExits(fn) {
+			bad[b] = true
+		}
+	}
+	if c.inArm[fn] {
+		for _, b := range fn.Blocks {
+			bad[b] = bad[b] || !inLoop(b)
 		}
 	}
 	for changed := true; changed; {
@@ -2470,6 +2621,49 @@ func (c *checker) failureArm(b *ssa.BasicBlock) bool {
 		}
 	}
 	return false
+}
+
+// errorExits returns fn's blocks on a branch taken when an error is not
+// nil, for each such branch that ends fn: every path from it returns or
+// panics without leaving the blocks it dominates, and none of them is in a
+// loop. In a function run once in a root's call, such a branch runs at most
+// once, as a return of the error would; reach still follows its calls into
+// the module, so a loop in one is checked.
+func (c *checker) errorExits(fn *ssa.Function) []*ssa.BasicBlock {
+	var out []*ssa.BasicBlock
+	for _, p := range fn.Blocks {
+		ifi, ok := p.Instrs[len(p.Instrs)-1].(*ssa.If)
+		if !ok {
+			continue
+		}
+		x, op := nilCompare(ifi.Cond)
+		if x == nil || !types.IsInterface(x.Type()) || !types.Implements(x.Type(), errorType.Underlying().(*types.Interface)) {
+			continue
+		}
+		s := p.Succs[1]
+		if op == token.NEQ {
+			s = p.Succs[0]
+		}
+		if len(s.Preds) != 1 || inLoop(p) {
+			continue
+		}
+		var arm []*ssa.BasicBlock
+		ends := true
+		for _, b := range fn.Blocks {
+			if !s.Dominates(b) {
+				continue
+			}
+			arm = append(arm, b)
+			ends = ends && !inLoop(b)
+			for _, next := range b.Succs {
+				ends = ends && s.Dominates(next)
+			}
+		}
+		if ends {
+			out = append(out, arm...)
+		}
+	}
+	return out
 }
 
 // reaches reports whether a path from one of from reaches to without
@@ -3022,6 +3216,9 @@ func (c *checker) callAllocs(call ssa.CallInstruction) []string {
 	}
 	for _, callee := range callees {
 		if c.appendRoot(callee) {
+			if c.boundedRoot(callee) {
+				continue
+			}
 			if dst := appendedTo(cm, callee); dst == nil || !c.reused(dst) {
 				out = append(out, "calls "+funcName(callee))
 			} else if !c.ownAppendCall(call, dst) {
@@ -3125,6 +3322,9 @@ func (c *checker) summaryAllocs(call ssa.CallInstruction, callee *ssa.Function, 
 	}
 	c.noteWhy(call, why)
 	if s.Shaped && s.Appends[f] {
+		if s.Bounded {
+			return nil
+		}
 		if dst := appendedTo(call.Common(), callee); dst == nil || !c.reused(dst) {
 			return []string{"calls " + name}
 		} else if !c.ownAppendCall(call, dst) {

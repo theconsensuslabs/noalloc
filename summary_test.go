@@ -312,10 +312,10 @@ func TestAGenericMethodsCallIsSummarizedFromItsBody(t *testing.T) {
 		t.Fatal(err)
 	}
 	i := slices.IndexFunc(res.Findings, func(f Finding) bool {
-		return strings.HasSuffix(f.Func, ".home") && slices.Contains(f.Reasons, "calls hash/maphash.Comparable")
+		return strings.HasSuffix(f.Func, ".hash") && slices.Contains(f.Reasons, "calls hash/maphash.Comparable")
 	})
 	if i < 0 {
-		t.Fatal("no finding for Map.home's call to maphash.Comparable")
+		t.Fatal("no finding for Map.hash's call to maphash.Comparable")
 	}
 	if why := res.Findings[i].Why["calls hash/maphash.Comparable"]; !strings.HasPrefix(why, "hash/maphash.Comparable calls ") {
 		t.Errorf("maphash.Comparable[K] is not summarized from its body: %q", why)

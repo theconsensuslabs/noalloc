@@ -2,6 +2,7 @@ package noalloc
 
 import (
 	"crypto/sha256"
+	"fmt"
 	"hash/maphash"
 	"path/filepath"
 	"strings"
@@ -98,20 +99,24 @@ func TestAnUnlabeledAllowlistLineIsAnError(t *testing.T) {
 // from source by listing it in SourceModules.
 const boundedModule = "github.com/theconsensuslabs/noalloc/bounded"
 
-// TestEscaperModulesAllocateNothing checks html/template and net/url from
-// source, with each call out of them judged by what the called code
-// allocates rather than by the allowlist: each append function they mark
-// allocates only to grow its destination, and neither holds an exemption.
+// TestEscaperModulesAllocateNothing checks noalloc's html/template, net/url,
+// and fmt from source, with each call out of them judged by what the
+// called code allocates: each append function they mark allocates only to
+// grow its destination, and none holds an exemption.
 func TestEscaperModulesAllocateNothing(t *testing.T) {
-	for _, mod := range []struct{ dir, path string }{
-		{"html/template", "github.com/theconsensuslabs/noalloc/html/template"},
-		{"net/url", "github.com/theconsensuslabs/noalloc/net/url"},
+	for _, mod := range []struct {
+		dir, path string
+		allow     []string
+	}{
+		{"html/template", "github.com/theconsensuslabs/noalloc/html/template", nil},
+		{"net/url", "github.com/theconsensuslabs/noalloc/net/url", nil},
+		{"fmt", "github.com/theconsensuslabs/noalloc/fmt", nil},
 	} {
 		dir, err := filepath.Abs(mod.dir)
 		if err != nil {
 			t.Fatal(err)
 		}
-		res, err := Check(Config{Dir: dir, Patterns: []string{"."}, Module: mod.path, Root: dir,
+		res, err := Check(Config{Dir: dir, Patterns: []string{"."}, Module: mod.path, Root: dir, Allow: mod.allow,
 			SummaryCache: summaryCacheDir})
 		if err != nil {
 			t.Fatal(err)
@@ -145,5 +150,98 @@ func TestBoundedAllocatesNothing(t *testing.T) {
 	}
 	for _, f := range res.Findings {
 		t.Errorf("bounded allocates: %s", f)
+	}
+}
+
+// TestAFreeListPutIsCheckedAgainstItsCallersFits checks a root that gives a
+// value back to a FreeList: Put calls the value's Fits, so a Fits that
+// allocates is reported, where it is defined, and one that does not passes.
+func TestAFreeListPutIsCheckedAgainstItsCallersFits(t *testing.T) {
+	dir, err := filepath.Abs("bounded")
+	if err != nil {
+		t.Fatal(err)
+	}
+	file := filepath.Join(dir, "putcaller.go")
+	const caller = `package bounded
+
+type kept struct{ b []byte }
+
+var keptSink []byte
+
+func (k *kept) Fits() bool { %s; return cap(k.b) <= 64 }
+
+var keptList = NewFreeList[*kept](2)
+
+//noalloc:root
+func giveBack(k *kept) { keptList.Put(k) }
+`
+	for _, c := range []struct {
+		fits  string
+		found bool
+	}{{"_ = keptSink", false}, {"keptSink = make([]byte, cap(k.b))", true}} {
+		res, err := Check(Config{Dir: dir, Patterns: []string{"."}, Module: boundedModule, Root: dir,
+			Allow: strings.Split(Allowlist, "\n"), Overlay: map[string][]byte{file: fmt.Appendf(nil, caller, c.fits)}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		found := false
+		for _, f := range res.Findings {
+			if strings.Contains(f.String(), "kept).Fits") {
+				found = true
+			}
+		}
+		if found != c.found {
+			t.Errorf("with Fits doing %q, Fits was reported: %v, want %v; findings %v", c.fits, found, c.found, res.Findings)
+		}
+	}
+}
+
+// TestAFreeListMissIsCheckedAtItsCaller checks a root that takes a value from
+// a FreeList and makes its own on a miss: the caller's constructor is
+// reported where it is defined when it allocates, and passes when it does not.
+func TestAFreeListMissIsCheckedAtItsCaller(t *testing.T) {
+	dir, err := filepath.Abs("bounded")
+	if err != nil {
+		t.Fatal(err)
+	}
+	file := filepath.Join(dir, "getcaller.go")
+	const caller = `package bounded
+
+type taken struct{ b []byte }
+
+func (*taken) Fits() bool { return true }
+
+var spareTaken taken
+
+func newTaken() *taken { %s }
+
+var takenList = NewFreeList[*taken](2)
+
+//noalloc:root
+func take() *taken {
+	if v, ok := takenList.Get(); ok {
+		return v
+	}
+	return newTaken()
+}
+`
+	for _, c := range []struct {
+		body  string
+		found bool
+	}{{"return &spareTaken", false}, {"return &taken{b: make([]byte, 0, 64)}", true}} {
+		res, err := Check(Config{Dir: dir, Patterns: []string{"."}, Module: boundedModule, Root: dir,
+			Allow: strings.Split(Allowlist, "\n"), Overlay: map[string][]byte{file: fmt.Appendf(nil, caller, c.body)}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		found := false
+		for _, f := range res.Findings {
+			if strings.Contains(f.String(), "newTaken") {
+				found = true
+			}
+		}
+		if found != c.found {
+			t.Errorf("with the constructor doing %q, it was reported: %v, want %v; findings %v", c.body, found, c.found, res.Findings)
+		}
 	}
 }

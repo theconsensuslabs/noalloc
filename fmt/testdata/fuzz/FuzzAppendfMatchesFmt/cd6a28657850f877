@@ -1,0 +1,5 @@
+go test fuzz v1
+string("%1[")
+string("0")
+int64(55)
+float64(-70.05267857142857)

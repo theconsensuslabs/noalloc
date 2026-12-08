@@ -818,6 +818,66 @@ func CopyByHand(b []byte) {
 	}
 }
 
+// TestABoundedCallGrowsNothing checks //noalloc:bounded: a call of a
+// function so marked never grows what it appends to, where the same call of
+// one only marked //noalloc:append may, and the mark, like that one, needs a
+// function shaped like append.
+func TestABoundedCallGrowsNothing(t *testing.T) {
+	dir, err := filepath.Abs("testdata/fixture")
+	if err != nil {
+		t.Fatal(err)
+	}
+	file := filepath.Join(dir, "fixture.go")
+	src, err := os.ReadFile(file)
+	if err != nil {
+		t.Fatal(err)
+	}
+	add := `
+var boundSink []byte
+
+//noalloc:bounded
+func AppendWithin(dst []byte, s string) []byte {
+	if n := cap(dst) - len(dst); len(s) > n {
+		s = s[:n]
+	}
+	return append(dst, s...)
+}
+
+//noalloc:append
+func AppendAll(dst []byte, s string) []byte {
+	return append(dst, s...)
+}
+
+//noalloc:root
+func CallsWithin(s string) { boundSink = AppendWithin(boundSink[:0], s) }
+
+//noalloc:root
+func CallsAll(s string) { boundSink = AppendAll(boundSink[:0], s) }
+`
+	check := func(add string) (*Result, error) {
+		return Check(Config{Dir: dir, Patterns: []string{"."}, Module: "fixture", Scratch: []string{"fixture.Scratch"},
+			Allow: strings.Split(Allowlist, "\n"), Root: dir, Overlay: map[string][]byte{file: []byte(string(src) + add)}})
+	}
+	res, err := check(add)
+	if err != nil {
+		t.Fatal(err)
+	}
+	calls := func(fn, callee string) bool {
+		return slices.ContainsFunc(res.Findings, func(f Finding) bool {
+			return f.Func == fn && slices.ContainsFunc(f.Reasons, func(r string) bool { return strings.Contains(r, callee) })
+		})
+	}
+	if calls("fixture.CallsWithin", "AppendWithin") {
+		t.Error("a call of a function marked //noalloc:bounded is reported as growing what it appends to")
+	}
+	if !calls("fixture.CallsAll", "AppendAll") {
+		t.Error("a call of a function marked only //noalloc:append is not reported")
+	}
+	if _, err := check("\n//noalloc:bounded\nfunc Within(s string) string { return s }\n"); err == nil || !strings.Contains(err.Error(), "Within") {
+		t.Errorf("err = %v; want a function marked //noalloc:bounded and not shaped like append named", err)
+	}
+}
+
 // TestSetupThroughAnAtomicIsSetup checks that a value made the first time an
 // atomic field is found empty, and stored to it, is first-use setup, as one
 // stored to a plain field is, and that a value made each time is not.

@@ -1,0 +1,610 @@
+package alloctest
+
+import (
+	"fmt"
+	"os"
+	"os/exec"
+	"runtime"
+	"runtime/debug"
+	"runtime/metrics"
+	"slices"
+	"strings"
+	"sync"
+	"testing"
+)
+
+var sink64 []byte
+
+// alloc64 allocates one 64-byte object, which fills its size class exactly.
+//
+//go:noinline
+func alloc64() { sink64 = make([]byte, 64) }
+
+// threads is how many OS threads the runtime holds.
+func threads() int {
+	n, _ := runtime.ThreadCreateProfile(nil)
+	return n
+}
+
+// lockThreads makes n goroutines hold OS threads of their own at once, then
+// lets them go. Threads the process does not already hold are made for them.
+//
+//go:noinline
+func lockThreads(n int) {
+	var locked, done sync.WaitGroup
+	release := make(chan struct{})
+	locked.Add(n)
+	done.Add(n)
+	for range n {
+		go holdThread(&locked, &done, release)
+	}
+	locked.Wait()
+	close(release)
+	done.Wait()
+}
+
+// holdThread holds an OS thread until release closes. Locking the first thread
+// in a process starts a thread of the runtime's own, and blocking on release
+// takes a wait record from the runtime's free list, so the runtime allocates
+// its bookkeeping under this function's frame.
+func holdThread(locked, done *sync.WaitGroup, release chan struct{}) {
+	defer done.Done()
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+	locked.Done()
+	<-release
+}
+
+// OS threads the measured code makes the runtime start, and the runtime's other
+// bookkeeping (see bookkeepingFrames), are not charged to it, even inside a worker whose allocations
+// are. The first measurement starts 64 more threads than the process holds,
+// each with a goroutine blocked on a channel; the second reuses the threads.
+// Both count the same, which is what the code itself allocates, and no more.
+func TestThreadsStartedInsideAMeasurementAreNotCounted(t *testing.T) {
+	n := threads() + 64
+	before := threads()
+	lock := func() { lockThreads(n) }
+	first := Measure(t, lock, holdThread)
+	made := threads() - before
+	second := Measure(t, lock, holdThread)
+	if made < 32 {
+		t.Fatalf("control: the first measurement made %d OS threads, want at least 32", made)
+	}
+	if first.Bytes != second.Bytes || first.Objects != second.Objects {
+		t.Fatalf("a measurement that made %d OS threads counted differently from one that made none:\n%s", made, Diff(first, second))
+	}
+	t.Logf("%d threads made; both measurements: %v", made, first)
+}
+
+// A goroutine the test did not ask to measure allocates throughout the
+// measurement, and none of it is counted.
+func TestAnotherGoroutinesAllocationsAreNotCounted(t *testing.T) {
+	stop, step := make(chan struct{}), make(chan struct{})
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		var keep [][]byte
+		for i := 0; ; i++ {
+			keep = append(keep[:0], make([]byte, 1024))
+			if i%100 == 99 {
+				select {
+				case step <- struct{}{}:
+				case <-stop:
+					return
+				}
+			}
+		}
+	}()
+	defer func() { close(stop); wg.Wait() }()
+	c := Measure(t, func() {
+		alloc64()
+		// Let the other goroutine allocate 1,000 times inside the window.
+		for range 10 {
+			<-step
+		}
+	})
+	if c.Bytes != 64 || c.Objects != 1 {
+		t.Fatalf("want the 64 bytes in 1 object the measured code allocates, got %v", c)
+	}
+}
+
+// worker allocates 128 bytes for each job.
+func worker(jobs <-chan chan<- []byte) {
+	for reply := range jobs {
+		reply <- make([]byte, 128)
+	}
+}
+
+var sinkJob []byte
+
+// Work the measured code hands to a running worker goroutine is charged to it
+// when the worker's function is named.
+func TestWorkHandedToANamedWorkerIsCounted(t *testing.T) {
+	jobs := make(chan chan<- []byte)
+	defer close(jobs)
+	go worker(jobs)
+	reply := make(chan []byte)
+	job := func() {
+		jobs <- reply
+		sinkJob = <-reply
+	}
+	job()
+	with := Measure(t, job, worker)
+	without := Measure(t, job)
+	if with.Bytes != 128 || with.Objects != 1 {
+		t.Errorf("with the worker named: want its 128 bytes in 1 object, got %v", with)
+	}
+	if without.Bytes != 0 || without.Objects != 0 {
+		t.Errorf("without the worker named: want nothing, got %v", without)
+	}
+}
+
+// deep allocates d frames below its first call.
+//
+//go:noinline
+func deep(d int) {
+	if d == 0 {
+		alloc64()
+		return
+	}
+	deep(d - 1)
+}
+
+var sinkDeepMB []byte
+
+// deepMB allocates a megabyte d frames below its first call, which the profile
+// records at any rate.
+//
+//go:noinline
+func deepMB(d int) {
+	if d == 0 {
+		sinkDeepMB = make([]byte, 1<<20)
+		return
+	}
+	deepMB(d - 1)
+}
+
+// A stack is charged the same at every depth the profile keeps, whether its
+// short form settles it or the text profile has to, and however much the
+// stacks the short form cannot settle grew between measurements, inside a
+// Series and outside one.
+func TestEveryDepthIsChargedTheSame(t *testing.T) {
+	for _, d := range []int{0, shortDepth - 6, shortDepth - 4, shortDepth - 2, shortDepth, shortDepth + 8, 60, profileDepth - 12} {
+		t.Run(fmt.Sprint(d), func(t *testing.T) {
+			deepMB(shortDepth + 20)
+			if c := Measure(t, func() { deep(d) }); c.Bytes != 64 || c.Objects != 1 {
+				t.Fatalf("a stack %d calls deep: %v, want 64 bytes in one object", d, c)
+			}
+			s := NewSeries(t)
+			for i := range 4 {
+				deepMB(shortDepth + 20 + i)
+				if c := s.Measure(func() { deep(d) }); c.Bytes != 64 || c.Objects != 1 {
+					t.Fatalf("call %d of a series, a stack %d calls deep: %v, want 64 bytes in one object", i, d, c)
+				}
+			}
+			s.Stop()
+			sinkDeepMB = nil
+		})
+	}
+}
+
+// Measurements whose stacks the short form settles do not read the text
+// profile, which costs far more.
+func TestShallowMeasurementsReadOnlyTheShortProfile(t *testing.T) {
+	Measure(t, alloc64)
+	was := fullReads
+	s := NewSeries(t)
+	for range 50 {
+		s.Measure(alloc64)
+	}
+	s.Stop()
+	for range 50 {
+		Measure(t, alloc64)
+	}
+	if n := fullReads - was; n > 0 {
+		t.Fatalf("100 measurements of a shallow stack read the text profile %d times, want 0", n)
+	}
+}
+
+// An allocation too deep for the profile to show whether the measured code made
+// it fails the test, rather than going uncounted.
+func TestAStackTooDeepToAttributeFails(t *testing.T) {
+	if os.Getenv("ALLOCTEST_CHILD") == "1" {
+		Measure(t, func() { deep(profileDepth + 10) })
+		return
+	}
+	shallow := Measure(t, func() { deep(10) })
+	if shallow.Bytes != 64 {
+		t.Fatalf("control: a shallow stack should count its 64 bytes, got %v", shallow)
+	}
+	cmd := exec.Command(os.Args[0], "-test.run=^TestAStackTooDeepToAttributeFails$", "-test.v")
+	cmd.Env = append(os.Environ(), "ALLOCTEST_CHILD=1")
+	out, err := cmd.CombinedOutput()
+	if want := fmt.Sprintf("deeper than the profile's %d frames", profileDepth); err == nil || !strings.Contains(string(out), want) {
+		t.Errorf("the child should fail naming the deep stack; err %v, output:\n%s", err, out)
+	}
+}
+
+// A binary that records deeper stacks, as GODEBUG=profstackdepth or a test
+// file's go:debug line sets, has a stack past the default 128 frames
+// attributed rather than failed.
+func TestADeeperProfileAttributesDeeperStacks(t *testing.T) {
+	if os.Getenv("ALLOCTEST_CHILD") == "deep" {
+		if c := Measure(t, func() { deep(300) }); c.Bytes != 64 {
+			t.Fatalf("a stack 300 calls deep under a 512-frame profile should count its 64 bytes, got %v", c)
+		}
+		return
+	}
+	cmd := exec.Command(os.Args[0], "-test.run=^TestADeeperProfileAttributesDeeperStacks$", "-test.v")
+	cmd.Env = append(os.Environ(), "ALLOCTEST_CHILD=deep", "GODEBUG=profstackdepth=512")
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Errorf("the child should pass; err %v, output:\n%s", err, out)
+	}
+}
+
+// Two counts of different work list the stack that differs.
+func TestDiffNamesTheStackThatDiffers(t *testing.T) {
+	allocs := func(n int) func() {
+		return func() {
+			for range n {
+				alloc64()
+			}
+		}
+	}
+	one := Measure(t, allocs(1))
+	two := Measure(t, allocs(2))
+	d := Diff(one, two)
+	if !strings.Contains(d, "64 bytes in 1 objects, then 128 bytes in 2 objects") || !strings.Contains(d, "alloctest.alloc64") {
+		t.Fatalf("Diff should name alloc64's stack:\n%s", d)
+	}
+	if Diff(one, one) != "" {
+		t.Fatalf("a count should not differ from itself")
+	}
+}
+
+var pool = sync.Pool{New: func() any { return new([64]byte) }}
+
+// What a sync.Pool held before a measurement still serves inside it, so a warm
+// path that takes from a pool measures as warm. One processor, so the Get
+// runs on the processor that made the Put.
+func TestAPoolFilledBeforeAMeasurementStillServes(t *testing.T) {
+	if race {
+		t.Skip("the race runtime's sync.Pool drops a quarter of what it is given")
+	}
+	defer runtime.GOMAXPROCS(runtime.GOMAXPROCS(1))
+	pool.Put(pool.Get())
+	c := Measure(t, func() { pool.Put(pool.Get()) })
+	if c.Objects != 0 {
+		t.Fatalf("a Get from a filled pool allocated: %v", c)
+	}
+}
+
+// Each call of a Series finds in a sync.Pool what the call before it put
+// there, however many calls run, where two Measures in a row put two
+// collections between the calls and empty the pool.
+func TestASeriesKeepsWhatEachCallPutInAPool(t *testing.T) {
+	if race {
+		t.Skip("the race runtime's sync.Pool drops a quarter of what it is given")
+	}
+	pool.Put(pool.Get())
+	s := NewSeries(t)
+	for i := range 16 {
+		if c := s.Measure(func() { pool.Put(pool.Get()) }); c.Objects != 0 {
+			t.Fatalf("call %d of a series: a Get from the pool the call before filled allocated: %v", i, c)
+		}
+	}
+	s.Stop()
+	Measure(t, func() { pool.Put(pool.Get()) })
+	if c := Measure(t, func() { pool.Put(pool.Get()) }); c.Objects != 1 {
+		t.Fatalf("control: the second of two Measures should find the pool emptied, and allocated %v", c)
+	}
+}
+
+// A series that is not stopped is stopped when its test ends, so the next
+// test can measure.
+func TestASeriesLeftRunningStopsWithItsTest(t *testing.T) {
+	t.Run("left running", func(t *testing.T) { NewSeries(t).Measure(func() {}) })
+	Measure(t, func() {})
+}
+
+var sinkMB []byte
+
+// A call that allocates past seriesHeadroom is collected while it runs, so its
+// garbage does not pile up until it returns, and every byte is still charged.
+func TestACallPastTheHeadroomIsCollectedWhileItRuns(t *testing.T) {
+	const pieces = 4 * seriesHeadroom >> 20
+	cycles := []metrics.Sample{{Name: "/gc/cycles/total:gc-cycles"}}
+	var during uint64
+	c := Measure(t, func() {
+		metrics.Read(cycles)
+		before := cycles[0].Value.Uint64()
+		for range pieces {
+			sinkMB = make([]byte, 1<<20)
+		}
+		metrics.Read(cycles)
+		during = cycles[0].Value.Uint64() - before
+	})
+	sinkMB = nil
+	if during < 3 {
+		t.Errorf("%d collections ran while a call allocated %d MB with %d MB of headroom, want at least 3", during, pieces, seriesHeadroom>>20)
+	}
+	if c.Bytes < pieces<<20 {
+		t.Errorf("charged %d bytes, want at least the %d the call allocated", c.Bytes, pieces<<20)
+	}
+}
+
+var (
+	sinkWord   *uint64
+	sinkSmall  *[8]*int
+	sinkLarge  []byte
+	sinkMap    map[int]int
+	sinkString string
+	textBytes  = []byte("thirty-two bytes of string text.")
+)
+
+// allocKinds are calls that each allocate one kind of object, and whether the
+// runtime packs it into a tiny block.
+var allocKinds = []struct {
+	name string
+	fn   func()
+	tiny bool
+}{
+	{"one word, pointer-free", func() { sinkWord = new(uint64) }, true},
+	{"two words, pointer-free", func() { sinkWord = new(uint64); sinkWord = new(uint64) }, true},
+	{"small, with pointers", func() { sinkSmall = new([8]*int) }, false},
+	{"large", func() { sinkLarge = make([]byte, 64<<10) }, false},
+	{"map", func() { sinkMap = make(map[int]int, 64) }, false},
+	{"string conversion", func() { sinkString = string(textBytes) }, false},
+}
+
+// tinyObjects is how many objects Measure charges for n pointer-free objects
+// of 8 bytes, which the runtime packs two to a 16-byte block outside -race.
+func tinyObjects(n int) uint64 {
+	if race {
+		return uint64(n)
+	}
+	return uint64((n + 1) / 2)
+}
+
+// Every kind of allocation is charged the same on every call, whatever the
+// code before the call allocated, and as many objects as AllocsPerRun counts
+// apart from pointer-free objects under 16 bytes, which are charged by the
+// 16-byte block they open.
+func TestEveryKindIsChargedTheSameOnEveryCall(t *testing.T) {
+	defer runtime.GOMAXPROCS(runtime.GOMAXPROCS(1))
+	for _, k := range allocKinds {
+		t.Run(k.name, func(t *testing.T) {
+			want := uint64(testing.AllocsPerRun(10, k.fn))
+			if k.tiny {
+				want = tinyObjects(int(want))
+			}
+			s := NewSeries(t)
+			for i := range 6 {
+				// Leave the processor's tiny block at a different offset
+				// before each call.
+				for range i {
+					sinkWord = new(uint64)
+				}
+				done := make(chan struct{})
+				go func() { sinkWord = new(uint64); close(done) }()
+				<-done
+				if c := s.Measure(k.fn); c.Objects != want {
+					t.Fatalf("call %d: %d objects, want %d:\n%v", i, c.Objects, want, c)
+				}
+			}
+			s.Stop()
+		})
+	}
+}
+
+// A pointer-free object under 16 bytes that fits in a tiny block another
+// goroutine opened on the same processor during the call is not charged, as
+// Count documents. Under -race nothing is packed, so it is.
+func TestATinyObjectInABlockOpenedMidCallIsNotCharged(t *testing.T) {
+	defer runtime.GOMAXPROCS(runtime.GOMAXPROCS(1))
+	openBlock, blockOpened := make(chan struct{}), make(chan struct{})
+	go func() {
+		for range openBlock {
+			sinkWord = new(uint64)
+			blockOpened <- struct{}{}
+		}
+	}()
+	defer close(openBlock)
+	want := uint64(0)
+	if race {
+		want = 1
+	}
+	for i := range 5 {
+		c := Measure(t, func() {
+			openBlock <- struct{}{}
+			<-blockOpened
+			sinkWord = new(uint64)
+		})
+		if c.Objects != want {
+			t.Fatalf("call %d: %d objects, want %d:\n%v", i, c.Objects, want, c)
+		}
+	}
+}
+
+var deepFromAnotherGoroutine = make(chan struct{})
+
+// A collection another goroutine starts between the measurement's two reads
+// of the profile, after allocating from a stack that shares its first frames
+// with a deep stack the measured code allocated from, is not charged to the
+// measured code.
+func TestACollectionBetweenTheReadsIsNotCharged(t *testing.T) {
+	betweenReads = func() {
+		betweenReads = nil
+		go func() {
+			deep(shortDepth + 4)
+			runtime.GC()
+			deepFromAnotherGoroutine <- struct{}{}
+		}()
+		<-deepFromAnotherGoroutine
+	}
+	defer func() { betweenReads = nil }()
+	if c := Measure(t, func() { deep(shortDepth + 4) }); c.Bytes != 64 || c.Objects != 1 {
+		t.Fatalf("%v, want 64 bytes in one object", c)
+	}
+	if betweenReads != nil {
+		t.Fatal("control: the measurement never read the text profile")
+	}
+}
+
+var stackSink [][]byte
+
+// grow adds stacks 0 to n-1 to the profile, each a distinct stack.
+func grow(n int) {
+	defer func(rate int) { runtime.MemProfileRate = rate }(runtime.MemProfileRate)
+	runtime.MemProfileRate = 1
+	for i := range n {
+		growBit(i, 10)
+	}
+	stackSink = nil
+	runtime.GC()
+}
+
+// growBit allocates through one of two frames for each of b's low k bits, so
+// each b under 1<<k allocates from a stack of its own.
+func growBit(b, k int) {
+	switch {
+	case k == 0:
+		stackSink = append(stackSink, make([]byte, 24))
+	case b&1 == 0:
+		growZero(b>>1, k-1)
+	default:
+		growOne(b>>1, k-1)
+	}
+}
+
+//go:noinline
+func growZero(b, k int) { growBit(b, k) }
+
+//go:noinline
+func growOne(b, k int) { growBit(b, k) }
+
+// What a measurement allocates of its own does not grow with the number of
+// stacks the profile has recorded: once the profile's stacks are known, 4
+// measurements copy none of the stacks the test put there, read no text
+// profile, and leave the profile rate alone, at 64, 256, and 1,024 distinct
+// stacks. Copying a stack and reading the text profile are the only work a
+// measurement allocates for. Stacks that are new to the profile, such as the
+// runtime's own or those of the measurement's bookkeeping, are each copied
+// once whenever they appear, which no profile size changes.
+func TestAMeasurementsOwnCostDoesNotGrowWithTheProfile(t *testing.T) {
+	const self = pkgPrefix + "TestAMeasurementsOwnCostDoesNotGrowWithTheProfile"
+	for _, n := range []int{64, 256, 1024} {
+		grow(n)
+		var stacks, reads, changes int
+		for i := range 8 {
+			if i == 4 {
+				if len(profile.stacks) < n {
+					t.Fatalf("control: the profile holds %d stacks after growing to %d", len(profile.stacks), n)
+				}
+				stacks, reads, changes = len(profile.stacks), fullReads, rateChanges
+			}
+			Measure(t, alloc64)
+		}
+		if c := rateChanges - changes; c != 0 {
+			t.Fatalf("with %d stacks in the profile, 4 measurements changed the profile rate %d times, want none: the runtime records the next allocation on each processor after a change, so which of their own allocations reach the profile would depend on where they ran", n, c)
+		}
+		var b strings.Builder
+		copied := 0
+		for _, stk := range profile.stacks[stacks:] {
+			var names []string
+			frames := runtime.CallersFrames(stk)
+			for {
+				f, more := frames.Next()
+				names = append(names, f.Function)
+				if !more {
+					break
+				}
+			}
+			if !slices.Contains(names, self) || slices.Contains(names, pkgPrefix+"Measure") {
+				continue
+			}
+			copied++
+			fmt.Fprintf(&b, "\t%s\n\n", strings.Join(names, "\n\t"))
+		}
+		if r := fullReads - reads; copied != 0 || r != 0 {
+			t.Fatalf("with %d stacks in the profile, 4 measurements copied %d of the test's stacks and read the text profile %d times, want none; the stacks:\n%s", n, copied, r, b.String())
+		}
+	}
+}
+
+// liveHeap is what the heap holds after a collection, in bytes.
+func liveHeap() uint64 {
+	runtime.GC()
+	live := []metrics.Sample{{Name: "/gc/heap/live:bytes"}}
+	metrics.Read(live)
+	return live[0].Value.Uint64()
+}
+
+// A test that measures many times holds no more than one that measures a few
+// times: nothing a finished measurement read from the profile outlives it. The
+// buffer every measurement reads the profile into is shared and grows with the
+// profile, so its growth is not counted.
+func TestMeasurementsHoldNothingOnceTheyReturn(t *testing.T) {
+	held := func(measures int) uint64 {
+		var grown uint64
+		t.Run(fmt.Sprint(measures), func(t *testing.T) {
+			before, buffer := liveHeap(), profile.text.Cap()
+			for range measures {
+				Measure(t, alloc64)
+			}
+			after := liveHeap() - uint64(profile.text.Cap()-buffer)
+			grown = max(after, before) - before
+		})
+		return grown
+	}
+	one, sixteen := held(16), held(256)
+	if sixteen > one+256<<10 {
+		t.Fatalf("the heap grew %d bytes over 16 measurements and %d over 256, want no more than 256 KB more", one, sixteen)
+	}
+}
+
+// A measurement leaves the memory limit as it found it.
+func TestAMeasurementRestoresTheMemoryLimit(t *testing.T) {
+	const limit = 3 << 30
+	was := debug.SetMemoryLimit(limit)
+	t.Cleanup(func() { debug.SetMemoryLimit(was) })
+	Measure(t, func() {})
+	if got := debug.SetMemoryLimit(-1); got != limit {
+		t.Fatalf("the memory limit is %d after Measure, want the %d it was before", got, limit)
+	}
+}
+
+// A measurement leaves the profile rate as it found it, so tests that run
+// after one in the same binary are not slowed by recording every allocation.
+func TestAMeasurementRestoresTheProfileRate(t *testing.T) {
+	was := runtime.MemProfileRate
+	t.Cleanup(func() { runtime.MemProfileRate = was })
+	const rate = 4096
+	runtime.MemProfileRate = rate
+	Measure(t, func() {})
+	if got := runtime.MemProfileRate; got != rate {
+		t.Fatalf("MemProfileRate is %d after Measure, want the %d it was before", got, rate)
+	}
+}
+
+// A measurement's calls run on one processor, so a sync.Pool's per-processor
+// cache, which the collection between calls leaves only its own processor
+// able to read, serves every call; GOMAXPROCS is as it was once the
+// measurement ends.
+func TestAMeasurementRunsOnOneProcessor(t *testing.T) {
+	defer runtime.GOMAXPROCS(runtime.GOMAXPROCS(4))
+	var inside []int
+	s := NewSeries(t)
+	for range 3 {
+		s.Measure(func() { inside = append(inside, runtime.GOMAXPROCS(0)) })
+	}
+	s.Stop()
+	Measure(t, func() { inside = append(inside, runtime.GOMAXPROCS(0)) })
+	if !slices.Equal(inside, []int{1, 1, 1, 1}) {
+		t.Errorf("GOMAXPROCS inside the measured calls was %v, want 1 in each", inside)
+	}
+	if got := runtime.GOMAXPROCS(0); got != 4 {
+		t.Errorf("GOMAXPROCS is %d after the measurements, want the 4 it was before", got)
+	}
+}

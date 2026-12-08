@@ -31,6 +31,9 @@ type summary struct {
 	Alloc   [8]bool
 	Appends [8]bool
 	Shaped  bool `json:",omitempty"`
+	// Bounded is, shaped like append, that the function is marked
+	// //noalloc:bounded, so a call never grows its first argument.
+	Bounded bool `json:",omitempty"`
 	// Returns is whether, shaped like append, every return of the function
 	// is its first argument appended to.
 	Returns bool `json:",omitempty"`
@@ -51,7 +54,7 @@ type summary struct {
 
 // summaryFormat names how summaries are worked out, so that a cache written
 // another way is not read.
-const summaryFormat = "5"
+const summaryFormat = "6"
 
 // testHookCompiledCode, when set, can answer that a conversion is compiled
 // without a copy whatever its code says.
@@ -398,7 +401,7 @@ func summarize(cfg Config, env []string, names []string, archives map[string]str
 	}
 
 	c := &checker{cfg: cfg, prog: prog, fset: prog.Fset, exempt: map[string]map[int]bool{}, lines: map[string][]string{},
-		appends: map[*ssa.Function]bool{}, fixed: map[types.Type]bool{}, marks: map[*ast.Comment]bool{},
+		appends: map[*ssa.Function]bool{}, wrapsModule: map[*ssa.Function]bool{}, fixed: map[types.Type]bool{}, marks: map[*ast.Comment]bool{},
 		lineState: map[string]map[int]uint8{}, moduleFiles: map[string]bool{}, inlinedBodies: map[*ssa.Function]bool{},
 		impls: map[string][]*ssa.Function{}, open: map[ssa.CallInstruction]bool{}, files: map[string]*ast.File{}, fileInfo: map[string]*types.Info{}}
 	c.world = func(path string) bool { return !cfg.inModule(path) && !runtimePackage(path) }
@@ -658,6 +661,7 @@ func (s *summarizer) summary(pkgs []*packages.Package, byName map[string]*ssa.Fu
 		var sum summary
 		sum.Shaped = appendSignature(fn.Signature)
 		sum.Returns = sum.Shaped && s.returnsAppended(fn)
+		sum.Bounded = sum.Shaped && markedBounded(fn)
 		for _, f := range failureContexts {
 			sum.Alloc[f] = s.query(func() bool { return s.allocates(fn, f, false) })
 			sum.Appends[f] = sum.Shaped && !s.query(func() bool { return s.allocates(fn, f, true) })
@@ -839,6 +843,24 @@ func appendSignature(sig *types.Signature) bool {
 	first := sig.Params().At(0).Type()
 	_, slice := first.Underlying().(*types.Slice)
 	return slice && types.Identical(first, sig.Results().At(0).Type())
+}
+
+// markedBounded reports whether fn, or the generic function it instantiates,
+// is declared with //noalloc:bounded.
+func markedBounded(fn *ssa.Function) bool {
+	if o := fn.Origin(); o != nil {
+		fn = o
+	}
+	fd, ok := fn.Syntax().(*ast.FuncDecl)
+	if !ok || fd.Doc == nil {
+		return false
+	}
+	for _, cm := range fd.Doc.List {
+		if strings.TrimSpace(cm.Text) == "//noalloc:bounded" {
+			return true
+		}
+	}
+	return false
 }
 
 // returnsAppended reports whether fn, shaped like append, returns its first
