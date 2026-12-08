@@ -277,7 +277,7 @@ func readProfileDepth() int {
 	defer func(rate int) { runtime.MemProfileRate = rate }(runtime.MemProfileRate)
 	runtime.MemProfileRate = 1
 	runtime.GC()
-	depthSink = depthProbe(4096)
+	probe := depthProbe(4096)
 	runtime.GC()
 	depth := 0
 	for _, c := range textSnapshot() {
@@ -293,15 +293,12 @@ func readProfileDepth() int {
 			}
 		}
 	}
-	depthSink = nil
+	runtime.KeepAlive(probe)
 	if depth == 0 {
 		panic("alloctest: the allocs profile has no record of depthProbe's allocation")
 	}
 	return depth
 }
-
-// depthSink keeps depthProbe's allocation on the heap.
-var depthSink *[16]byte
 
 // depthProbe allocates n calls deep.
 //
