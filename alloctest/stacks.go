@@ -236,7 +236,7 @@ func (s *Series) Estimate(fn func(), rate int) uint64 {
 	// whatever its size, so it would be weighted as a random sample that it
 	// is not. This one takes that place, in a frame the estimate leaves out,
 	// on the one processor the Series runs on.
-	rateChangeSink = new([8]*byte)
+	rateChangeSink.Store(new([8]*byte))
 	call(fn)
 	runtime.MemProfileRate = s.rate
 	runtime.GOMAXPROCS(s.procs)
@@ -276,7 +276,7 @@ func (s *Series) Estimate(fn func(), rate int) uint64 {
 }
 
 // rateChangeSink holds the allocation Estimate makes after changing the rate.
-var rateChangeSink *[8]*byte
+var rateChangeSink atomic.Pointer[[8]*byte]
 
 // record is what one of the runtime's profile records has counted: its object
 // size, the allocations of that size, and its stack's length.
