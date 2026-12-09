@@ -18,6 +18,7 @@ func TestZeroPassesAFunctionThatDoesNotAllocate(t *testing.T) {
 // detector. The failing test runs in a child process so this one can read
 // its result.
 func TestZeroFailsAFunctionThatAllocates(t *testing.T) {
+	SkipIfOff(t)
 	if os.Getenv("ALLOCTEST_CHILD") == "1" {
 		Zero(t, "a new buffer", func() { sink = make([]byte, 64) })
 		return

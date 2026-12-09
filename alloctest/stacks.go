@@ -1,21 +1,21 @@
 package alloctest
 
 import (
-	"bytes"
 	"encoding/binary"
 	"fmt"
+	"math"
+	"os"
 	"path/filepath"
 	"reflect"
 	"runtime"
 	"runtime/debug"
 	"runtime/metrics"
-	"runtime/pprof"
 	"slices"
-	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
+	"unsafe"
 )
 
 // pkgPrefix is how every function in this package is named in a stack.
@@ -40,7 +40,10 @@ var bookkeepingFrames = []string{
 var ownFrames = []string{
 	pkgPrefix + "NewSeries", pkgPrefix + "newSeries",
 	pkgPrefix + "(*Series).Measure", pkgPrefix + "fillTinyBlock",
-	pkgPrefix + "funcNames",
+	pkgPrefix + "funcNames", pkgPrefix + "read", pkgPrefix + "bucketID",
+	pkgPrefix + "named", pkgPrefix + "(*measurement).charge",
+	pkgPrefix + "(*measurement).classify", pkgPrefix + "readRecords",
+	pkgPrefix + "(*Series).Run", pkgPrefix + "(*Series).Estimate",
 }
 
 // Count is what a measurement charged to the measured code: the bytes and heap
@@ -79,8 +82,9 @@ type Stack struct {
 // collection moves what every sync.Pool holds to the pool's victim cache, where
 // a Get on the processor that Put it still finds it; a second empties it. To
 // measure calls one after another that draw on pools the earlier calls filled,
-// use a Series. The call runs on one processor (GOMAXPROCS 1), so every
-// call finds what the one before it put in a pool's per-processor cache.
+// use a Series. A Series runs on one processor (GOMAXPROCS 1), so every
+// call finds what the one before it, or the code between them, put in a
+// pool's per-processor cache.
 // Measurements must not overlap: one started while another runs fails t.
 func Measure(t testing.TB, fn func(), workers ...any) Count {
 	t.Helper()
@@ -91,7 +95,10 @@ func Measure(t testing.TB, fn func(), workers ...any) Count {
 
 // Series measures calls one after another, as Measure does each, with one
 // collection between each call and the next, so what a call puts in a
-// sync.Pool is in the pool's victim cache for the next. Apart from those,
+// sync.Pool is in the pool's victim cache for the next. From NewSeries to Stop
+// the process runs on one processor, and only those collections run on all of
+// them, so code a test runs between calls uses the per-processor caches the
+// calls use. Apart from those collections,
 // collection runs only inside a call that allocates more than seriesHeadroom,
 // so garbage the test makes between calls is freed at the end of the next
 // call. workers must be idle between calls: what they allocate then is
@@ -117,6 +124,7 @@ func NewSeries(t testing.TB, workers ...any) *Series {
 
 func newSeries(t testing.TB, workers []any) *Series {
 	t.Helper()
+	SkipIfOff(t)
 	if active.Add(1) != 1 {
 		active.Add(-1)
 		t.Fatal("alloctest: a measurement started while another was running; tests that measure allocation must not run in parallel")
@@ -134,20 +142,25 @@ func newSeries(t testing.TB, workers []any) *Series {
 	// which would empty the pools the calls draw from.
 	s.gc = debug.SetGCPercent(-1)
 	s.limit = debug.SetMemoryLimit(-1)
-	var ok bool
-	s.last, ok = s.m.read(profile.reads[0])
+	s.last = read(profile.reads[0])
 	s.spare = profile.reads[1]
 	allowHeadroom()
-	if !ok {
-		s.Stop()
-		t.Fatal(collectedWhileReading)
-	}
+	runtime.GOMAXPROCS(1)
 	return s
 }
 
-// collectedWhileReading is how a measurement fails when collections that
-// other goroutines started kept changing the profile between its two reads.
-const collectedWhileReading = "alloctest: collections another goroutine started kept changing the profile while the measurement read it; stop the goroutines that call runtime.GC before measuring"
+// SkipEnv names the environment variable that, set to anything but "", makes
+// every measurement skip its test, for a run that wants the other tests fast.
+const SkipEnv = "ALLOCTEST_SKIP"
+
+// SkipIfOff skips t when SkipEnv is set. Measure, NewSeries, and Zero call it;
+// a test that does costly setup before measuring can call it first.
+func SkipIfOff(t testing.TB) {
+	t.Helper()
+	if os.Getenv(SkipEnv) != "" {
+		t.Skip("allocation measurements are off: " + SkipEnv + " is set")
+	}
+}
 
 // Measure is what one call of fn allocates, counted as the package-level
 // Measure counts it.
@@ -156,36 +169,142 @@ func (s *Series) Measure(fn func()) Count {
 	if s.stopped {
 		s.t.Fatal("alloctest: a measurement on a stopped Series")
 	}
-	// Only the call runs on one processor and records every allocation, so the
-	// test around it and the collections between calls run at full speed.
-	// sync.Pool and the tiny allocator keep per-processor state, and the
-	// collection between calls leaves a pool's values where only their own
-	// processor finds them, so on several processors a call's count would
-	// depend on which one it ran on. A rate of 1 records every allocation
-	// from the first, whatever the sampling state the processor held.
-	runtime.GOMAXPROCS(1)
+	// sync.Pool and the tiny allocator keep per-processor state, and a pool
+	// keeps the first value each processor puts in it where no other
+	// processor looks, so on several processors a call's count would depend
+	// on where it and the code before it ran. The series holds one processor
+	// for that, and lends the collection between calls all of them, since
+	// the goroutine measuring waits in it. A rate of 1 records every
+	// allocation from the first, whatever the sampling state the processor
+	// held.
 	runtime.MemProfileRate = 1
 	fillTinyBlock()
 	call(fn)
 	runtime.MemProfileRate = s.rate
 	runtime.GOMAXPROCS(s.procs)
 	runtime.GC()
-	after := shortSnapshot(s.spare)
-	c, deep, readText := s.m.charge(s.last, after)
-	ok := true
-	if readText {
-		after, ok = s.m.read(after)
-	}
+	runtime.GOMAXPROCS(1)
+	after := read(s.spare)
+	c, deep := s.m.charge(s.last, after)
 	s.spare, s.last = s.last, after
 	allowHeadroom()
-	if !ok {
-		s.t.Fatal(collectedWhileReading)
-	}
 	if len(deep) > 0 {
 		s.t.Fatalf("alloctest: %d stack(s) that allocated during the measurement were deeper than the profile's %d frames, so whether the measured code made them is unknown:\n\n%s",
 			len(deep), profileDepth, strings.Join(deep, "\n\n"))
 	}
 	return c
+}
+
+// Run calls fn as Measure does, with the same collection after it, but neither
+// records nor counts what it allocates, so calls that warm what the measured
+// ones draw on leave the process as a measured call would, for less.
+func (s *Series) Run(fn func()) {
+	s.t.Helper()
+	if s.stopped {
+		s.t.Fatal("alloctest: a call on a stopped Series")
+	}
+	fn()
+	runtime.GOMAXPROCS(s.procs)
+	runtime.GC()
+	runtime.GOMAXPROCS(1)
+	// What fn allocated is in the profile now, so the next measurement does
+	// not charge it.
+	s.last = read(s.last)
+	allowHeadroom()
+}
+
+// Estimate is about how many bytes one call of fn allocates, charged as Measure
+// charges them, from the profile sampling one allocation in about every rate
+// bytes instead of every allocation. Sampling every allocation can cost more
+// than the call itself does, while the error of an estimate stays a small part
+// of a large total. It is for a bound far above what fn allocates, never a
+// count to compare exactly. The rate is at most MaxEstimateRate.
+func (s *Series) Estimate(fn func(), rate int) uint64 {
+	s.t.Helper()
+	if s.stopped {
+		s.t.Fatal("alloctest: an estimate on a stopped Series")
+	}
+	if rate < 1 {
+		s.t.Fatalf("alloctest: an estimate's rate is %d bytes, under 1", rate)
+	}
+	if rate > MaxEstimateRate {
+		s.t.Fatalf("alloctest: an estimate's rate is %d bytes, past the %d the runtime samples at", rate, MaxEstimateRate)
+	}
+	before := readRecords(nil)
+	runtime.MemProfileRate = rate
+	// The runtime records the first allocation after the rate changes
+	// whatever its size, so it would be weighted as a random sample that it
+	// is not. This one takes that place, in a frame the estimate leaves out,
+	// on the one processor the Series runs on.
+	rateChangeSink = new([8]*byte)
+	call(fn)
+	runtime.MemProfileRate = s.rate
+	runtime.GOMAXPROCS(s.procs)
+	runtime.GC()
+	runtime.GOMAXPROCS(1)
+	after := readRecords(nil)
+	s.last = read(s.last)
+	allowHeadroom()
+	profile.Lock()
+	defer profile.Unlock()
+	var bytes float64
+	var deep []string
+	for stack, a := range after {
+		grew := a.objects - before[stack].objects
+		if grew <= 0 {
+			continue
+		}
+		v, frames := s.m.classify(bucketID(unsafe.Slice(stack, a.depth)))
+		if v == tooDeep {
+			deep = append(deep, frames)
+		}
+		if v != measured {
+			continue
+		}
+		// A sampled record stands for the allocations of its size the sampler
+		// passed over: one is taken with probability 1-e^(-size/rate), as
+		// runtime/pprof scales them.
+		size := float64(a.size)
+		bytes += float64(grew) * size / (1 - math.Exp(-size/float64(rate)))
+	}
+	if len(deep) > 0 {
+		slices.Sort(deep)
+		s.t.Fatalf("alloctest: %d stack(s) that allocated during the estimate were deeper than the profile's %d frames, so whether the measured code made them is unknown:\n\n%s",
+			len(deep), profileDepth, strings.Join(deep, "\n\n"))
+	}
+	return uint64(bytes)
+}
+
+// rateChangeSink holds the allocation Estimate makes after changing the rate.
+var rateChangeSink *[8]*byte
+
+// record is what one of the runtime's profile records has counted: its object
+// size, the allocations of that size, and its stack's length.
+type record struct {
+	size, objects int64
+	depth         int
+}
+
+// readRecords is every record of the allocation profile by its stack's first
+// frame, the address the runtime keeps for the record's life.
+func readRecords(into map[*uintptr]record) map[*uintptr]record {
+	profile.Lock()
+	defer profile.Unlock()
+	n, ok := readMemProfile(profile.records, true)
+	for !ok {
+		profile.records = make([]memRecord, n+n/4+16)
+		n, ok = readMemProfile(profile.records, true)
+	}
+	if into == nil {
+		into = make(map[*uintptr]record, n)
+	}
+	for _, r := range profile.records[:n] {
+		if len(r.Stack) > 0 {
+			into[&r.Stack[0]] = record{r.ObjectSize, r.AllocObjects, len(r.Stack)}
+		}
+	}
+	clear(profile.records)
+	return into
 }
 
 // Stop ends the series, restoring collection.
@@ -198,6 +317,7 @@ func (s *Series) Stop() {
 	s.last, s.spare = nil, nil
 	debug.SetGCPercent(s.gc)
 	debug.SetMemoryLimit(s.limit)
+	runtime.GOMAXPROCS(s.procs)
 	active.Add(-1)
 }
 
@@ -252,17 +372,11 @@ type measurement struct {
 	workers []string
 }
 
-// tally is what one stack in the text profile counts.
-type tally struct {
-	stack []uintptr
-	counts
-}
-
 // counts is what the records of one stack add up to.
 type counts struct{ bytes, objects uint64 }
 
-// snapshot is a read of runtime.MemProfile, summed by the number profile.ids
-// gives each stack.
+// snapshot is a read of the allocation profile, summed by the number
+// profile.stackIDs gives each stack.
 type snapshot []counts
 
 // profileDepth is the most frames the runtime records for an allocation:
@@ -280,12 +394,18 @@ func readProfileDepth() int {
 	probe := depthProbe(4096)
 	runtime.GC()
 	depth := 0
-	for _, c := range textSnapshot() {
+	n, ok := readMemProfile(nil, true)
+	var records []memRecord
+	for !ok {
+		records = make([]memRecord, n+n/4+64)
+		n, ok = readMemProfile(records, true)
+	}
+	for _, r := range records[:n] {
 		// The runtime's allocator can head the stack, before depthProbe.
-		frames := runtime.CallersFrames(c.stack[:min(len(c.stack), 4)])
+		frames := runtime.CallersFrames(r.Stack[:min(len(r.Stack), 4)])
 		for f, more := frames.Next(); ; f, more = frames.Next() {
 			if f.Function == pkgPrefix+"depthProbe" {
-				depth = max(depth, len(c.stack))
+				depth = max(depth, len(r.Stack))
 				break
 			}
 			if !more {
@@ -330,43 +450,42 @@ func allowHeadroom() {
 	debug.SetMemoryLimit(int64(held) + seriesHeadroom)
 }
 
+// frame is one function of a stack, as a measurement names it.
+type frame struct {
+	function, file string
+	line           int
+}
+
 var profile struct {
 	sync.Mutex
-	text    bytes.Buffer
-	records []runtime.MemProfileRecord
-	key     []byte
-	ids     []int
-	// stackIDs numbers each stack runtime.MemProfile has shown, by its
-	// frames, and stacks holds each by its number. The runtime never frees a
-	// stack's records, so neither grows past the stacks the process has
+	records []memRecord
+	// byBucket numbers each of the runtime's records by the address of its
+	// stack. The runtime keeps one record for each stack and object size and
+	// never frees one, so this grows only with the stacks the process has
 	// allocated from.
+	byBucket map[*uintptr]int
+	// stackIDs numbers each stack by its frames, and stacks holds each by
+	// its number.
 	stackIDs map[string]int
 	stacks   [][]uintptr
+	key      []byte
+	// names holds each numbered stack's frames, named the first time a
+	// measurement needs them, and nil until then.
+	names [][]frame
 	// reads are the snapshots a Series reads into, kept between Series so a
 	// measurement allocates only for stacks the profile had not shown before.
 	reads [2]snapshot
 }
 
-// stopRecording turns the profile off until the function it returns is called,
-// for reading the text profile, which allocates on every record. Only that
-// read uses it: after each change of the rate, the runtime still records the
-// next allocation on each processor, so which of a measurement's own
-// allocations reach the profile would depend on where it ran. The rest of a
-// measurement allocates only for stacks the profile had not shown before, and
-// those allocations are recorded every time.
-func stopRecording() func() {
-	rateChanges++
-	rate := runtime.MemProfileRate
-	runtime.MemProfileRate = 0
-	return func() { runtime.MemProfileRate = rate }
-}
+// stacksNamed counts the stacks whose frames a measurement has named, the
+// costly part of attributing a stack, which happens once per stack.
+var stacksNamed int
 
-// shortDepth is how many frames runtime.MemProfile keeps of a stack.
-const shortDepth = len(runtime.MemProfileRecord{}.Stack0)
-
-// stackID is the number of stk's first shortDepth frames. profile is locked.
-func stackID(stk []uintptr) int {
-	stk = stk[:min(len(stk), shortDepth)]
+// bucketID is the number of the stack stk heads. profile is locked.
+func bucketID(stk []uintptr) int {
+	if id, ok := profile.byBucket[&stk[0]]; ok {
+		return id
+	}
 	profile.key = profile.key[:0]
 	for _, pc := range stk {
 		profile.key = binary.LittleEndian.AppendUint64(profile.key, uint64(pc))
@@ -375,190 +494,69 @@ func stackID(stk []uintptr) int {
 	if !ok {
 		if profile.stackIDs == nil {
 			profile.stackIDs = map[string]int{}
+			profile.byBucket = map[*uintptr]int{}
 		}
 		id = len(profile.stacks)
 		profile.stackIDs[string(profile.key)] = id
-		profile.stacks = append(profile.stacks, slices.Clone(stk))
+		profile.stacks = append(profile.stacks, stk)
+		profile.names = append(profile.names, nil)
 	}
+	profile.byBucket[&stk[0]] = id
 	return id
 }
 
-// sized is into with room for every numbered stack, each at zero.
-func sized(into snapshot) snapshot {
-	n := len(profile.stacks)
-	if cap(into) < n {
-		return make(snapshot, n, n+n/4)
-	}
-	into = into[:n]
-	clear(into)
-	return into
-}
-
-// shortSnapshot reads every allocation the profile has recorded into into,
-// by the first shortDepth frames of its stack. It reads runtime.MemProfile,
-// which names no functions, so it costs a small part of what textSnapshot
-// does.
-func shortSnapshot(into snapshot) snapshot {
+// read sums every allocation the profile has recorded into into, by stack. It
+// copies no stack and names no function, so its cost is a map lookup for each
+// of the runtime's records.
+func read(into snapshot) snapshot {
 	profile.Lock()
 	defer profile.Unlock()
-	n, ok := runtime.MemProfile(profile.records, true)
+	n, ok := readMemProfile(profile.records, true)
 	for !ok {
-		profile.records = make([]runtime.MemProfileRecord, n+n/4+16)
-		n, ok = runtime.MemProfile(profile.records, true)
+		profile.records = make([]memRecord, n+n/4+16)
+		n, ok = readMemProfile(profile.records, true)
 	}
-	profile.ids = profile.ids[:0]
-	for i := range profile.records[:n] {
-		profile.ids = append(profile.ids, stackID(profile.records[i].Stack()))
+	records := profile.records[:n]
+	for i := range records {
+		if len(records[i].Stack) > 0 {
+			bucketID(records[i].Stack)
+		}
 	}
-	into = sized(into)
-	for i, id := range profile.ids {
-		r := &profile.records[i]
-		into[id].bytes += uint64(r.AllocBytes)
-		into[id].objects += uint64(r.AllocObjects)
+	if k := len(profile.stacks); cap(into) < k {
+		into = make(snapshot, k, k+k/4)
+	} else {
+		into = into[:k]
+		clear(into)
 	}
+	for i := range records {
+		r := &records[i]
+		if len(r.Stack) == 0 {
+			continue
+		}
+		c := &into[profile.byBucket[&r.Stack[0]]]
+		c.bytes += uint64(r.AllocObjects * r.ObjectSize)
+		c.objects += uint64(r.AllocObjects)
+	}
+	clear(records)
 	return into
 }
 
-// full is the last textSnapshot a measurement read, summed by short stack as
-// byShort. A record's counts only grow, so where byShort matches a short
-// snapshot on every stack the short form leaves unsettled, full is what the
-// text profile held for those stacks when the short snapshot was read.
-var full struct {
-	stacks  map[string]tally
-	byShort snapshot
-}
-
-// rateChanges counts the calls of stopRecording.
-var rateChanges int
-
-// betweenReads, when set, runs between a measurement's short read of the
-// profile and its read of the text profile.
-var betweenReads func()
-
-// fullReads is how many times readFull has read the text profile.
-var fullReads int
-
-// readFull reads the text profile into full.
-func readFull() map[string]tally {
-	fullReads++
-	full.stacks = textSnapshot()
-	profile.Lock()
-	defer profile.Unlock()
-	defer stopRecording()()
-	full.byShort = sized(full.byShort)
-	for _, c := range full.stacks {
-		id := stackID(c.stack)
-		if id >= len(full.byShort) {
-			full.byShort = append(full.byShort, make(snapshot, id+1-len(full.byShort))...)
-		}
-		full.byShort[id].bytes += c.bytes
-		full.byShort[id].objects += c.objects
-	}
-	return full.stacks
-}
-
-// verdicts caches whether each numbered stack is unsettled for measurements
-// whose workers are workers: 0 not yet known, 1 settled, 2 unsettled.
-var verdicts struct {
-	workers []string
-	of      []uint8
-}
-
-// unsettled reports whether stack id ends before any frame that decides how m
-// charges it.
-func (m *measurement) unsettled(id int) bool {
-	stk := profile.stacks[id]
-	if len(stk) < shortDepth {
-		return false
-	}
-	if !slices.Equal(verdicts.workers, m.workers) {
-		verdicts.workers, verdicts.of = m.workers, verdicts.of[:0]
-	}
-	if id >= len(verdicts.of) {
-		verdicts.of = append(verdicts.of, make([]uint8, id+1-len(verdicts.of))...)
-	}
-	if verdicts.of[id] == 0 {
-		verdicts.of[id] = 1
-		if v, _ := m.classify(stk, shortDepth); v == tooDeep {
-			verdicts.of[id] = 2
-		}
-	}
-	return verdicts.of[id] == 2
-}
-
-// current reports whether full holds what the text profile held when short
-// was read, for every stack short leaves unsettled.
-func (m *measurement) current(short snapshot) bool {
-	if full.stacks == nil {
-		return false
-	}
-	for id, c := range short {
-		if c.objects == 0 || !m.unsettled(id) {
-			continue
-		}
-		var b counts
-		if id < len(full.byShort) {
-			b = full.byShort[id]
-		}
-		if b != c {
-			return false
-		}
-	}
-	return true
-}
-
-// read takes a short snapshot into buf for which full is current, reading
-// the text profile again when it is not. A collection between the two reads
-// publishes more to the second, so it reads both again until they agree,
-// and reports false if they never do.
-func (m *measurement) read(buf snapshot) (snapshot, bool) {
-	for range 4 {
-		buf = shortSnapshot(buf)
-		if m.current(buf) {
-			return buf, true
-		}
-		readFull()
-	}
-	return buf, false
-}
-
-func textSnapshot() map[string]tally {
-	profile.Lock()
-	defer profile.Unlock()
-	defer stopRecording()()
-	profile.text.Reset()
-	if err := pprof.Lookup("allocs").WriteTo(&profile.text, 1); err != nil {
-		panic("alloctest: reading the allocs profile: " + err.Error())
-	}
-	m := map[string]tally{}
-	for line := range strings.SplitSeq(profile.text.String(), "\n") {
-		// A record is "inuse objects: inuse bytes [alloc objects: alloc bytes] @ pc pc ...".
-		counts, pcs, ok := strings.Cut(line, " @ ")
-		if !ok || strings.HasPrefix(line, "#") || strings.HasPrefix(line, "heap profile:") {
-			continue
-		}
-		_, alloc, ok := strings.Cut(counts, "[")
-		objects, size, ok2 := strings.Cut(strings.TrimSuffix(alloc, "]"), ": ")
-		o, err := strconv.ParseUint(objects, 10, 64)
-		n, err2 := strconv.ParseUint(size, 10, 64)
-		if !ok || !ok2 || err != nil || err2 != nil {
-			panic("alloctest: a record of the allocs profile does not parse: " + line)
-		}
-		c := m[pcs]
-		if c.stack == nil {
-			for f := range strings.FieldsSeq(pcs) {
-				pc, err := strconv.ParseUint(strings.TrimPrefix(f, "0x"), 16, 64)
-				if err != nil {
-					panic("alloctest: a stack of the allocs profile does not parse: " + line)
-				}
-				c.stack = append(c.stack, uintptr(pc))
+// named is stack id's frames, named once. profile is locked.
+func named(id int) []frame {
+	if profile.names[id] == nil {
+		stacksNamed++
+		frames := runtime.CallersFrames(profile.stacks[id])
+		names := []frame{}
+		for {
+			f, more := frames.Next()
+			names = append(names, frame{f.Function, filepath.Base(f.File), f.Line})
+			if !more {
+				break
 			}
 		}
-		c.bytes += n
-		c.objects += o
-		m[pcs] = c
+		profile.names[id] = names
 	}
-	return m
+	return profile.names[id]
 }
 
 // verdict is how a stack is charged.
@@ -570,15 +568,30 @@ const (
 	tooDeep                 // cut off before reaching any frame that decides
 )
 
-// charge sums the records that grew between two short snapshots, before and
-// after, and whose stack belongs to the measurement. Where a short stack ends
-// before any frame that decides, it reads the text profile, whose stacks are
-// longer, charges those by what grew since full was read, and reports
-// readText. It also returns each stack the text profile cut off before any
-// frame that decides, rather than guessing at it.
-func (m *measurement) charge(before, after snapshot) (c Count, deep []string, readText bool) {
+// charge sums the records that grew between two snapshots, before and after,
+// and whose stack belongs to the measurement. It also returns each stack the
+// profile cut off before any frame that decides, rather than guessing at it.
+func (m *measurement) charge(before, after snapshot) (c Count, deep []string) {
+	profile.Lock()
+	defer profile.Unlock()
 	byFrames := map[string]int{}
-	add := func(frames string, bytes, objects uint64) {
+	for id, a := range after {
+		var b counts
+		if id < len(before) {
+			b = before[id]
+		}
+		if a == b {
+			continue
+		}
+		v, frames := m.classify(id)
+		switch v {
+		case tooDeep:
+			deep = append(deep, frames)
+			continue
+		case foreign:
+			continue
+		}
+		bytes, objects := a.bytes-b.bytes, a.objects-b.objects
 		c.Bytes += bytes
 		c.Objects += objects
 		// Two return addresses on one line name the same frames.
@@ -591,44 +604,6 @@ func (m *measurement) charge(before, after snapshot) (c Count, deep []string, re
 		c.Stacks[i].Bytes += bytes
 		c.Stacks[i].Objects += objects
 	}
-	var unsettled []int
-	for id, a := range after {
-		var b counts
-		if id < len(before) {
-			b = before[id]
-		}
-		if a == b {
-			continue
-		}
-		switch v, frames := m.classify(profile.stacks[id], shortDepth); v {
-		case measured:
-			add(frames, a.bytes-b.bytes, a.objects-b.objects)
-		case tooDeep:
-			unsettled = append(unsettled, id)
-		}
-	}
-	if len(unsettled) > 0 {
-		if betweenReads != nil {
-			betweenReads()
-		}
-		readText = true
-		was := full.stacks
-		now := readFull()
-		profile.Lock()
-		for k, a := range now {
-			b := was[k]
-			if a.counts == b.counts || !slices.Contains(unsettled, stackID(a.stack)) {
-				continue
-			}
-			switch v, frames := m.classify(a.stack, profileDepth); v {
-			case measured:
-				add(frames, a.bytes-b.bytes, a.objects-b.objects)
-			case tooDeep:
-				deep = append(deep, frames)
-			}
-		}
-		profile.Unlock()
-	}
 	slices.Sort(deep)
 	slices.SortFunc(c.Stacks, func(a, b Stack) int {
 		if a.Bytes != b.Bytes {
@@ -636,37 +611,43 @@ func (m *measurement) charge(before, after snapshot) (c Count, deep []string, re
 		}
 		return strings.Compare(a.Frames, b.Frames)
 	})
-	return c, deep, readText
+	return c, deep
 }
 
-// classify walks stk from the allocation toward the root and decides at the
-// first frame that settles it. A stack depth frames long may have been cut
-// off. It also returns the frames it walked.
-func (m *measurement) classify(stk []uintptr, depth int) (verdict, string) {
+// classify walks stack id from the allocation toward the root and decides at
+// the first frame that settles it. A stack profileDepth frames long may have
+// been cut off. It also returns the frames it walked, for a stack that is not
+// foreign. profile is locked.
+func (m *measurement) classify(id int) (verdict, string) {
+	names := named(id)
+	v, end, decided := foreign, len(names), false
+walk:
+	for i, f := range names {
+		switch {
+		case slices.Contains(bookkeepingFrames, f.function):
+		case f.function == m.target || slices.Contains(m.workers, f.function):
+			v = measured
+		case slices.Contains(ownFrames, f.function):
+		default:
+			continue
+		}
+		end, decided = i+1, true
+		break walk
+	}
+	if !decided && len(profile.stacks[id]) >= profileDepth {
+		v = tooDeep
+	}
+	if v == foreign {
+		return v, ""
+	}
 	var b strings.Builder
-	frames := runtime.CallersFrames(stk)
-	for {
-		f, more := frames.Next()
-		if b.Len() > 0 {
+	for i, f := range names[:end] {
+		if i > 0 {
 			b.WriteByte('\n')
 		}
-		fmt.Fprintf(&b, "%s (%s:%d)", f.Function, filepath.Base(f.File), f.Line)
-		switch {
-		case slices.Contains(bookkeepingFrames, f.Function):
-			return foreign, b.String()
-		case f.Function == m.target || slices.Contains(m.workers, f.Function):
-			return measured, b.String()
-		case slices.Contains(ownFrames, f.Function):
-			return foreign, b.String()
-		}
-		if !more {
-			break
-		}
+		fmt.Fprintf(&b, "%s (%s:%d)", f.function, f.file, f.line)
 	}
-	if len(stk) >= depth {
-		return tooDeep, b.String()
-	}
-	return foreign, b.String()
+	return v, b.String()
 }
 
 // funcNames is the name a stack gives each function in fns.

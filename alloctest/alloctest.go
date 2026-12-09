@@ -12,6 +12,7 @@ const runs = 100
 // detector, which allocates for its own bookkeeping, it skips t instead.
 func Zero(t testing.TB, what string, f func()) {
 	t.Helper()
+	SkipIfOff(t)
 	if race {
 		t.Skip("the race detector allocates for its own bookkeeping")
 	}
