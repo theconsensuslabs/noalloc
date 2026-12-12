@@ -25,7 +25,8 @@ func replayGo(t *testing.T, out []byte, goroot, gomodcache string) []string {
 	if err := os.WriteFile(file, out, 0o644); err != nil {
 		t.Fatal(err)
 	}
-	script := fmt.Sprintf("#!/bin/sh\nif [ \"$1\" = env ]; then printf '%%s\\n%%s\\n' %q %q; exit 0; fi\ncat %q\n", goroot, gomodcache, file)
+	// The replayed output comes from no build cache: GOCACHE is off.
+	script := fmt.Sprintf("#!/bin/sh\nif [ \"$1\" = env ]; then printf '%%s\\n%%s\\noff\\n\\n' %q %q; exit 0; fi\ncat %q\n", goroot, gomodcache, file)
 	if err := os.WriteFile(filepath.Join(dir, "go"), []byte(script), 0o755); err != nil {
 		t.Fatal(err)
 	}

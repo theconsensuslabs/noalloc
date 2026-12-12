@@ -196,16 +196,26 @@ func TestEveryDepthIsChargedTheSame(t *testing.T) {
 // Naming a stack's functions is the costly part of attributing it, and each
 // stack is named once: after a round of measurements has seen every stack,
 // another round of the same 100 measurements, of stacks shallower and deeper
-// than runtime.MemProfile's 32 frames, names none of them.
+// than runtime.MemProfile's 32 frames, numbers and names none of them. Stacks
+// the profile held before the second round but that grew only outside every
+// measurement until then, as another goroutine's can, are named in the second
+// round, once each.
 func TestEachStackIsNamedOnce(t *testing.T) {
 	work := func() {
 		alloc64()
 		deep(shortDepth + 8)
 		deep(60)
 	}
+	// Stacks no earlier run in this process has seen.
+	base := elsewhereRuns * elsewhereStacks
+	elsewhereRuns++
+	second := false
 	round := func() {
 		s := NewSeries(t)
-		for range 50 {
+		for i := range 50 {
+			if second && i == 25 {
+				elsewhere(base)
+			}
 			s.Measure(work)
 		}
 		s.Stop()
@@ -213,18 +223,114 @@ func TestEachStackIsNamedOnce(t *testing.T) {
 			Measure(t, work)
 		}
 	}
+	// The first round's first read numbers these stacks, outside every
+	// measurement.
+	elsewhere(base)
 	// One call site, since where round is called from is part of every stack.
 	var stacks, names int
+	var was []bool
 	for i := range 2 {
 		if i == 1 {
-			stacks, names = len(profile.stacks), stacksNamed
+			stacks, names, was = len(profile.stacks), stacksNamed, namedFlags()
+			second = true
 		}
 		round()
 	}
-	// The package's own bookkeeping is sampled at the usual rate, so a stack
-	// of its own can first appear in either round, and is named once then.
-	if n, fresh := stacksNamed-names, len(profile.stacks)-stacks; n > fresh {
-		t.Fatalf("100 measurements of stacks already seen named %d stacks, and only %d were new", n, fresh)
+	named := namedSince(was)
+	for _, fns := range named {
+		if slices.Contains(fns, pkgPrefix+"alloc64") {
+			t.Errorf("the second round named a stack of the measured work, which the first named:\n\t%s", strings.Join(fns, "\n\t"))
+		}
+	}
+	late := 0
+	for id, stk := range profile.stacks[:stacks] {
+		if !was[id] && slices.Contains(funcsOf(stk), pkgPrefix+"allocElsewhere") {
+			if _, ok := named[id]; !ok {
+				t.Errorf("control: the second round did not name a stack another goroutine first grew in it:\n\t%s", strings.Join(funcsOf(stk), "\n\t"))
+			}
+			late++
+		}
+	}
+	if late < elsewhereStacks {
+		t.Errorf("control: the first round numbered and did not name %d stacks of another goroutine's, want at least %d", late, elsewhereStacks)
+	}
+	if n, want := stacksNamed-names, len(named); n != want {
+		t.Errorf("the second round named stacks %d times, want once for each of the %d it named", n, want)
+	}
+	for _, stk := range profile.stacks[stacks:] {
+		if fns := funcsOf(stk); slices.Contains(fns, pkgPrefix+"alloc64") {
+			t.Errorf("the second round numbered a stack of the measured work anew:\n\t%s", strings.Join(fns, "\n\t"))
+		}
+	}
+}
+
+// elsewhereStacks is how many distinct stacks elsewhere allocates from.
+const elsewhereStacks = 64
+
+// elsewhereRuns is how many runs of TestEachStackIsNamedOnce this process has
+// started.
+var elsewhereRuns int
+
+// elsewhere allocates once from each of elsewhereStacks distinct stacks on a
+// goroutine of its own, recording each, and returns when it has. The stacks
+// are the same for the same base whatever calls it, distinct for each base
+// under 1<<16 / elsewhereStacks, and no measurement charges them.
+func elsewhere(base int) {
+	done := make(chan struct{})
+	defer func(rate int) { runtime.MemProfileRate = rate }(runtime.MemProfileRate)
+	runtime.MemProfileRate = 1
+	go allocElsewhere(base, done)
+	<-done
+	stackSink = nil
+}
+
+// allocElsewhere is elsewhere's goroutine.
+func allocElsewhere(base int, done chan struct{}) {
+	for i := range elsewhereStacks {
+		growBit(base+i, 16)
+	}
+	close(done)
+}
+
+// namedFlags is which of the profile's numbered stacks have been named.
+func namedFlags() []bool {
+	profile.Lock()
+	defer profile.Unlock()
+	was := make([]bool, len(profile.names))
+	for id, n := range profile.names {
+		was[id] = n != nil
+	}
+	return was
+}
+
+// namedSince is the functions of each stack named since was was taken, by
+// the stack's number.
+func namedSince(was []bool) map[int][]string {
+	profile.Lock()
+	defer profile.Unlock()
+	out := map[int][]string{}
+	for id, n := range profile.names {
+		if n != nil && (id >= len(was) || !was[id]) {
+			fns := make([]string, len(n))
+			for i, f := range n {
+				fns[i] = f.function
+			}
+			out[id] = fns
+		}
+	}
+	return out
+}
+
+// funcsOf names each function of stk.
+func funcsOf(stk []uintptr) []string {
+	var names []string
+	frames := runtime.CallersFrames(stk)
+	for {
+		f, more := frames.Next()
+		names = append(names, f.Function)
+		if !more {
+			return names
+		}
 	}
 }
 
@@ -544,46 +650,51 @@ func growOne(b, k int) { growBit(b, k) }
 
 // What a measurement does of its own does not grow with the number of stacks
 // the profile has recorded: once the profile's stacks are known, 4
-// measurements number none of the stacks the test put there and name only
-// stacks new to the profile, at 64, 256, and 1,024 distinct stacks. Numbering a new stack and
-// naming one are the only work a measurement allocates for. Stacks that are
-// new to the profile, such as the runtime's own or those of the measurement's
-// bookkeeping, are each numbered once whenever they appear, which no profile
-// size changes.
+// measurements number and name none of the stacks the test put there, at 64,
+// 256, and 1,024 distinct stacks. Numbering a new stack and naming one are the
+// only work a measurement allocates for. Stacks that are new to the profile,
+// such as the runtime's own or those of the measurement's bookkeeping, are each
+// numbered once whenever they appear, and named once when a measurement first
+// sees them grow, which no profile size changes.
 func TestAMeasurementsOwnCostDoesNotGrowWithTheProfile(t *testing.T) {
 	const self = pkgPrefix + "TestAMeasurementsOwnCostDoesNotGrowWithTheProfile"
+	// The test's own stacks, apart from those through a measurement.
+	own := func(fns []string) bool {
+		return slices.Contains(fns, self) && !slices.Contains(fns, pkgPrefix+"Measure")
+	}
 	for _, n := range []int{64, 256, 1024} {
 		grow(n)
 		var stacks, names int
+		var was []bool
 		for i := range 8 {
 			if i == 4 {
 				if len(profile.stacks) < n {
 					t.Fatalf("control: the profile holds %d stacks after growing to %d", len(profile.stacks), n)
 				}
-				stacks, names = len(profile.stacks), stacksNamed
+				stacks, names, was = len(profile.stacks), stacksNamed, namedFlags()
 			}
 			Measure(t, alloc64)
 		}
 		var b strings.Builder
-		copied := 0
+		copied, renamed := 0, 0
 		for _, stk := range profile.stacks[stacks:] {
-			var names []string
-			frames := runtime.CallersFrames(stk)
-			for {
-				f, more := frames.Next()
-				names = append(names, f.Function)
-				if !more {
-					break
-				}
+			if fns := funcsOf(stk); own(fns) {
+				copied++
+				fmt.Fprintf(&b, "\t%s\n\n", strings.Join(fns, "\n\t"))
 			}
-			if !slices.Contains(names, self) || slices.Contains(names, pkgPrefix+"Measure") {
-				continue
-			}
-			copied++
-			fmt.Fprintf(&b, "\t%s\n\n", strings.Join(names, "\n\t"))
 		}
-		if r, fresh := stacksNamed-names, len(profile.stacks)-stacks; copied != 0 || r > fresh {
-			t.Fatalf("with %d stacks in the profile, 4 measurements numbered %d of the test's stacks, want none, and named %d stacks, of which only %d were new; the stacks:\n%s", n, copied, r, fresh, b.String())
+		named := namedSince(was)
+		for _, fns := range named {
+			if own(fns) {
+				renamed++
+				fmt.Fprintf(&b, "\t%s\n\n", strings.Join(fns, "\n\t"))
+			}
+		}
+		if copied != 0 || renamed != 0 {
+			t.Fatalf("with %d stacks in the profile, 4 measurements numbered %d and named %d of the test's stacks, want none; the stacks:\n%s", n, copied, renamed, b.String())
+		}
+		if r := stacksNamed - names; r != len(named) {
+			t.Fatalf("with %d stacks in the profile, 4 measurements named stacks %d times, want once for each of the %d they named", n, r, len(named))
 		}
 	}
 }

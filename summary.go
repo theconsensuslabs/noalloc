@@ -43,6 +43,10 @@ type summary struct {
 	// Bare is Alloc but for the function's own escapes, which the compiler
 	// reports again, as it decides them there, at a call it inlines.
 	Bare [8]bool
+	// Reports are the escape messages, as escapeText has them, the
+	// compiler reports in the function's body, for a caller to tell its
+	// escapes from others the compiler reports at the same inlined call.
+	Reports []string `json:",omitempty"`
 	// Assumed are the allowlist lines that kept the summary from
 	// allocating: each covers a function the summary reached that would
 	// allocate without it.
@@ -54,7 +58,11 @@ type summary struct {
 
 // summaryFormat names how summaries are worked out, so that a cache written
 // another way is not read.
-const summaryFormat = "6"
+const summaryFormat = "8"
+
+// testHookFound, when set, can change the findings, by file and line, that
+// the cross-check compares the compiled code against.
+var testHookFound func(found map[string]map[int]*Finding)
 
 // testHookCompiledCode, when set, can answer that a conversion is compiled
 // without a copy whatever its code says.
@@ -204,14 +212,14 @@ type summarizer struct {
 	// inlined holds the calls the compiler inlined, and inlinedEsc those it
 	// reports an inlined body's escape at, other than a constant's, by
 	// position.
-	inlined, inlinedEsc map[token.Pos]bool
+	inlined    map[token.Pos]bool
+	inlinedEsc map[token.Pos][]string
 	// linknames maps a function declared with no body, as its package and
 	// name, to the symbol a //go:linkname directive binds it to.
 	linknames map[string]string
-	// noted holds where the compiler reported anything, and calls the
-	// callee of each call, by its position, for escapes at inlined calls.
-	noted map[string][]token.Pos
-	calls map[token.Pos]*ssa.Function
+	// calls holds each call with a static callee, by its position, for
+	// escapes at inlined calls.
+	calls map[token.Pos]ssa.CallInstruction
 	// judged holds the functions with a conversion their compiled code says
 	// makes no copy, in the order found, and worked out the keys of each
 	// function that decide which of its blocks run.
@@ -434,14 +442,9 @@ func summarize(cfg Config, env []string, names []string, archives map[string]str
 	for _, e := range comp.escapes {
 		s.escapes[e.file] = append(s.escapes[e.file], e)
 	}
-	// Where the compiler reported anything of its escape analysis, to tell
-	// an inlined closure compiled on its own from one only ever inlined.
-	s.noted = map[string][]token.Pos{}
-	for _, e := range comp.notes {
-		if pos, ok := c.posOf(e); ok {
-			s.noted[e.file] = append(s.noted[e.file], pos)
-		}
-	}
+	c.noted = c.notedPositions(comp.notes)
+	c.fileEscapes = s.escapes
+	c.inlinedAt = c.namesAt(comp.inlinedNames)
 	s.inlined = c.positions(comp.inlines)
 	c.zeroCopies = c.positions(comp.zeroCopies)
 	c.bufferedLines = map[asmPos]bool{}
@@ -461,7 +464,7 @@ func summarize(cfg Config, env []string, names []string, archives map[string]str
 		s.judge(in.Parent())
 		return ok
 	}
-	s.inlinedEsc = c.positions(inlinedEscapes(comp.escapes))
+	s.inlinedEsc = c.messagesAt(inlinedEscapes(comp.escapes))
 	byName := map[string]*ssa.Function{}
 	for _, fn := range c.allFunctions() {
 		byName[summaryName(fn)] = fn
@@ -662,6 +665,7 @@ func (s *summarizer) summary(pkgs []*packages.Package, byName map[string]*ssa.Fu
 		sum.Shaped = appendSignature(fn.Signature)
 		sum.Returns = sum.Shaped && s.returnsAppended(fn)
 		sum.Bounded = sum.Shaped && markedBounded(fn)
+		sum.Reports = s.c.reportsOf(fn)
 		for _, f := range failureContexts {
 			sum.Alloc[f] = s.query(func() bool { return s.allocates(fn, f, false) })
 			sum.Appends[f] = sum.Shaped && !s.query(func() bool { return s.allocates(fn, f, true) })
@@ -1075,9 +1079,11 @@ func (s *summarizer) scan(k sumKey, yield func(why) bool) {
 				consts := constArgs(call, g, known)
 				// Inlined, g's own escapes are what the compiler reports at
 				// the call: g allocates only as it does without them, or
-				// when the compiler reports one.
+				// when the compiler reports one. With fn itself inlined,
+				// what fn's compile reports at the call is decided again
+				// where fn is inlined, so it is left to fn's caller.
 				pos := call.Common().Pos()
-				bare := s.inlined[pos] && !s.inlinedEsc[pos]
+				bare := s.inlined[pos] && (k.bare || !c.escapeReported(call, g, s.inlinedEsc))
 				if dst := appendedTo(call.Common(), g); dst != nil && appendSignature(g.Signature) && c.reused(dst) {
 					// g appends to reused memory: it allocates only if it does
 					// more than grow that.
@@ -1260,9 +1266,9 @@ func (s *summarizer) escapesIn(fn *ssa.Function, ok map[*ssa.BasicBlock]bool) (e
 			// An escape at an inlined call is this function's when it is
 			// the call's boxed result; the callee's own summary has the rest.
 			if s.calls == nil {
-				s.calls = c.staticCallees()
+				s.calls = c.staticCalls()
 			}
-			msg, ok := c.inlinedEscape(s.calls[pos], e, s.noted)
+			msg, ok := c.inlinedEscape(s.calls[pos], e)
 			if !ok {
 				continue
 			}

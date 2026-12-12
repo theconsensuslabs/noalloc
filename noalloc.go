@@ -29,6 +29,7 @@ package noalloc
 
 import (
 	"bufio"
+	"bytes"
 	"cmp"
 	_ "embed"
 	"encoding/json"
@@ -52,7 +53,6 @@ import (
 
 	"golang.org/x/tools/go/ast/astutil"
 	"golang.org/x/tools/go/callgraph"
-	"golang.org/x/tools/go/callgraph/cha"
 	"golang.org/x/tools/go/callgraph/vta"
 	"golang.org/x/tools/go/packages"
 	"golang.org/x/tools/go/ssa"
@@ -313,7 +313,10 @@ func Check(cfg Config) (*Result, error) {
 	}
 	escapes := comp.escapes
 	c.inlinedCalls = c.positions(comp.inlines)
-	c.inlinedEscapes = c.positions(inlinedEscapes(escapes))
+	c.inlinedEscapes = c.messagesAt(inlinedEscapes(escapes))
+	c.noted = c.notedPositions(comp.notes)
+	c.fileEscapes = byFile(escapes)
+	c.inlinedAt = c.namesAt(comp.inlinedNames)
 	c.zeroCopies = c.positions(comp.zeroCopies)
 	defer comp.asm.close()
 	if err := c.recordCompiled(comp.asm); err != nil {
@@ -370,7 +373,10 @@ func Check(cfg Config) (*Result, error) {
 			c.check(fn, add)
 		}
 	}
-	c.matchEscapes(escapes, comp.notes, add)
+	c.matchEscapes(escapes, add)
+	if testHookFound != nil {
+		testHookFound(found)
+	}
 	if res.CrossCheck, err = c.crossCheck(comp.asm, found); err != nil {
 		return nil, err
 	}
@@ -556,7 +562,6 @@ type checker struct {
 	fset  *token.FileSet
 	allow allowlist
 	cg    *callgraph.Graph
-	cha   *callgraph.Graph
 	// modulePkgs are the module's packages, by path, and impls the methods
 	// implementers found for each interface method. open holds the interface
 	// method calls VTA resolves to nothing, which any implementation can
@@ -666,7 +671,20 @@ type checker struct {
 	// inlinedCalls holds the module's calls the compiler inlined, and
 	// inlinedEscapes those it reports an inlined body's escape at, other
 	// than a constant's, by position.
-	inlinedCalls, inlinedEscapes map[token.Pos]bool
+	inlinedCalls   map[token.Pos]bool
+	inlinedEscapes map[token.Pos][]string
+	// fileEscapes holds the escapes the compiler reports, by file, and
+	// reported the messages each function's compile reports in its body,
+	// as reportsOf works them out.
+	fileEscapes map[string][]escape
+	reported    map[*ssa.Function][]string
+	// inlinedAt holds the callees the compiler inlined at each call, as it
+	// names them.
+	inlinedAt map[token.Pos][]string
+	// noted holds where the compiler reported anything of its escape
+	// analysis, by file, to tell a closure compiled on its own from one only
+	// ever inlined.
+	noted map[string][]token.Pos
 	// stops holds, for each function reach entered, the signals it returns
 	// that every caller reach came to it from stops on.
 	stops map[*ssa.Function]map[signal]bool
@@ -1117,13 +1135,17 @@ func enclosingFunc(p *packages.Package, f *ast.File, pos token.Pos) string {
 	return "(package level)"
 }
 
-// graph builds the call graph: VTA over every function of the module, which
-// sees where values get their concrete types, starting from CHA. Each
+// graph builds the call graph: VTA over every function allFunctions has,
+// which sees where values get their concrete types, starting from CHA over
+// the same functions. Each
 // function's calls are in the order of its code, and each call's callees by
 // name, so what is found first does not change between runs.
 func (c *checker) graph() {
-	c.cha = cha.CallGraph(c.prog)
-	c.cg = vta.CallGraph(ssautil.AllFunctions(c.prog), c.cha)
+	all := map[*ssa.Function]bool{}
+	for _, fn := range c.allFunctions() {
+		all[fn] = true
+	}
+	c.cg = vta.CallGraph(all, nil)
 	for _, n := range c.cg.Nodes {
 		order := map[ssa.CallInstruction]int{}
 		for _, b := range n.Func.Blocks {
@@ -1169,10 +1191,63 @@ func (c *checker) orderName(fn *ssa.Function) string {
 // gives them.
 func (c *checker) allFunctions() []*ssa.Function {
 	if c.allFuncs == nil {
-		c.allFuncs = slices.Collect(maps.Keys(ssautil.AllFunctions(c.prog)))
+		c.allFuncs = slices.Collect(maps.Keys(withUnexportedMethods(c.prog, ssautil.AllFunctions(c.prog))))
 		slices.SortFunc(c.allFuncs, c.compareFuncs)
 	}
 	return c.allFuncs
+}
+
+// withUnexportedMethods adds to seen, the functions ssautil.AllFunctions
+// found, the methods of every named type that is not generic and the
+// functions they refer to, such as their closures. AllFunctions visits the
+// methods of exported types and of types with runtime type information only,
+// so it can leave out a method of an unexported type, which the call graph
+// and the matching of escapes to functions need.
+//
+// The walk over operands is adapted from AllFunctions in
+// golang.org/x/tools/go/ssa/ssautil (visit.go):
+//
+// Copyright 2013 The Go Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the GO_LICENSE file.
+func withUnexportedMethods(prog *ssa.Program, seen map[*ssa.Function]bool) map[*ssa.Function]bool {
+	var visit func(fn *ssa.Function)
+	visit = func(fn *ssa.Function) {
+		if seen[fn] {
+			return
+		}
+		seen[fn] = true
+		var buf [10]*ssa.Value
+		for _, b := range fn.Blocks {
+			for _, in := range b.Instrs {
+				for _, op := range in.Operands(buf[:0]) {
+					if g, ok := (*op).(*ssa.Function); ok {
+						visit(g)
+					}
+				}
+			}
+		}
+	}
+	for _, p := range prog.AllPackages() {
+		for _, m := range p.Members {
+			t, ok := m.(*ssa.Type)
+			if !ok || types.IsInterface(t.Type()) {
+				continue
+			}
+			named, ok := t.Type().(*types.Named)
+			if !ok || named.TypeParams() != nil {
+				continue
+			}
+			for _, typ := range []types.Type{named, types.NewPointer(named)} {
+				for sel := range prog.MethodSets.MethodSet(typ).Methods() {
+					if sel.Obj().(*types.Func).Signature().TypeParams() == nil {
+						visit(prog.MethodValue(sel))
+					}
+				}
+			}
+		}
+	}
+	return seen
 }
 
 // rootGroup is the roots of one group.
@@ -3307,7 +3382,7 @@ func (c *checker) summaryAllocs(call ssa.CallInstruction, callee *ssa.Function, 
 		f &^= failErrors
 	}
 	alloc, why := s.Alloc[f], s.Why[f]
-	if pos := call.Common().Pos(); alloc && c.inlinedCalls[pos] && !s.Bare[f] && !c.inlinedEscapes[pos] {
+	if alloc && c.inlinedCalls[call.Common().Pos()] && !s.Bare[f] && !c.escapeReported(call, callee, c.inlinedEscapes) {
 		// Inlined, the callee's own escapes are what the compiler reports
 		// at the call, and it reports none.
 		alloc = false
@@ -4149,7 +4224,7 @@ type span struct {
 
 // matchEscapes adds each heap escape the compiler reported inside a reached
 // function of the module, on a line its normal path runs.
-func (c *checker) matchEscapes(escapes, notes []escape, add func(*ssa.Function, site)) {
+func (c *checker) matchEscapes(escapes []escape, add func(*ssa.Function, site)) {
 	byFile := map[string][]span{}
 	reached := map[ast.Node][]*ssa.Function{}
 	for _, fn := range append(slices.Clone(c.order), c.coverOrder...) {
@@ -4167,18 +4242,7 @@ func (c *checker) matchEscapes(escapes, notes []escape, add func(*ssa.Function, 
 		byFile[file] = append(byFile[file], span{s.Pos(), s.End(), reached[s], lit})
 	}
 	lineBlocks := map[*ssa.Function]map[int][]*ssa.BasicBlock{}
-	var callees map[token.Pos]*ssa.Function
-	// noted holds where the compiler reported anything of its escape
-	// analysis, by file, to tell a closure compiled on its own from one only
-	// ever inlined.
-	noted := map[string][]token.Pos{}
-	for _, e := range notes {
-		if spans := byFile[e.file]; len(spans) > 0 {
-			if tf := c.fset.File(spans[0].pos); e.line <= tf.LineCount() {
-				noted[e.file] = append(noted[e.file], tf.LineStart(e.line)+token.Pos(e.col-1))
-			}
-		}
-	}
+	var calls map[token.Pos]ssa.CallInstruction
 	for _, e := range escapes {
 		spans := byFile[e.file]
 		if len(spans) == 0 {
@@ -4193,10 +4257,10 @@ func (c *checker) matchEscapes(escapes, notes []escape, add func(*ssa.Function, 
 			continue
 		}
 		if e.inlined {
-			if callees == nil {
-				callees = c.staticCallees()
+			if calls == nil {
+				calls = c.staticCalls()
 			}
-			msg, ok := c.inlinedEscape(callees[pos], e, noted)
+			msg, ok := c.inlinedEscape(calls[pos], e)
 			if !ok {
 				continue
 			}
@@ -4439,20 +4503,19 @@ func hasTypeParam(t types.Type, seen map[types.Type]bool) bool {
 // platform when it has none on every one.
 var zeroSize = types.SizesFor("gc", "amd64")
 
-// staticCallees maps the position of each call in the module, its opening
-// parenthesis as the compiler reports an inlined call at, to its callee.
-func (c *checker) staticCallees() map[token.Pos]*ssa.Function {
-	out := map[token.Pos]*ssa.Function{}
+// staticCalls maps the position of each call in the module with a static
+// callee, its opening parenthesis as the compiler reports an inlined call at,
+// to the call.
+func (c *checker) staticCalls() map[token.Pos]ssa.CallInstruction {
+	out := map[token.Pos]ssa.CallInstruction{}
 	for _, fn := range c.allFunctions() {
 		if !c.ours(fn) {
 			continue
 		}
 		for _, b := range fn.Blocks {
 			for _, in := range b.Instrs {
-				if call, ok := in.(ssa.CallInstruction); ok {
-					if callee := call.Common().StaticCallee(); callee != nil {
-						out[call.Common().Pos()] = callee
-					}
+				if call, ok := in.(ssa.CallInstruction); ok && call.Common().StaticCallee() != nil {
+					out[call.Common().Pos()] = call
 				}
 			}
 		}
@@ -4460,34 +4523,218 @@ func (c *checker) staticCallees() map[token.Pos]*ssa.Function {
 	return out
 }
 
-// inlinedEscape reports whether msg, an escape at a call to callee the
-// compiler inlined, allocates in the caller, and if so how to name it. The
-// caller's boxing of a result does. So does the inlined body's escape when
-// the callee is a closure the compiler never compiled on its own, which it
-// shows by reporting nothing inside it: no other report of that escape
-// exists. Any other is the body's, which its own compile reports where it is
-// written, since inlining only ever removes escapes.
-func (c *checker) inlinedEscape(callee *ssa.Function, e escape, noted map[string][]token.Pos) (string, bool) {
-	msg := e.msg
-	if r, ok := inlinedResult(callee, msg); ok {
-		return r, true
+// notedPositions is where notes, what the compiler reported of its escape
+// analysis, are, by file.
+func (c *checker) notedPositions(notes []escape) map[string][]token.Pos {
+	out := map[string][]token.Pos{}
+	for _, e := range notes {
+		if pos, ok := c.posOf(e); ok {
+			out[e.file] = append(out[e.file], pos)
+		}
 	}
-	if callee == nil || callee.Parent() == nil || !c.ours(callee) {
-		return "", false
-	}
-	syn := callee.Syntax()
+	return out
+}
+
+// compiledAlone reports whether the compiler ran escape analysis on fn, a
+// closure, on its own, which it shows by reporting something inside it. A
+// closure it inlines everywhere it is called, it compiles on its own only
+// when something else refers to it.
+func (c *checker) compiledAlone(fn *ssa.Function) bool {
+	syn := fn.Syntax()
 	if syn == nil {
-		return "", false
+		return true
 	}
-	for _, p := range noted[c.fset.Position(syn.Pos()).Filename] {
+	for _, p := range c.noted[c.fset.Position(syn.Pos()).Filename] {
 		// The closure's own position holds what its parent's compile says of it.
 		if p > syn.Pos() && p < syn.End() {
-			return "", false
+			return true
 		}
+	}
+	return false
+}
+
+// handedClosures are the closures of the module call passes as arguments,
+// which the compiler inlines along with a callee it inlines.
+func (c *checker) handedClosures(call ssa.CallInstruction) []*ssa.Function {
+	var out []*ssa.Function
+	for _, a := range call.Common().Args {
+		if mc, ok := a.(*ssa.MakeClosure); ok {
+			a = mc.Fn
+		}
+		if g, ok := a.(*ssa.Function); ok && g.Parent() != nil && c.ours(g) {
+			out = append(out, g)
+		}
+	}
+	return out
+}
+
+// escapeReported reports whether the compiler reported an escape of
+// callee's body at call, inlined, as esc holds the messages it reported by
+// position. When call is in a closure the compiler never compiled on its own,
+// the compiler reports the closure's escapes, and those of what it inlines,
+// at a call the closure was inlined into. That call's escapes are callee's
+// only where callee's own compile reports the same message.
+func (c *checker) escapeReported(call ssa.CallInstruction, callee *ssa.Function, esc map[token.Pos][]string) bool {
+	if len(esc[call.Common().Pos()]) > 0 {
+		return true
+	}
+	var own []string
+	for fn := call.Parent(); fn != nil && fn.Parent() != nil && !c.compiledAlone(fn); fn = fn.Parent() {
+		for _, b := range fn.Parent().Blocks {
+			for _, in := range b.Instrs {
+				outer, ok := in.(ssa.CallInstruction)
+				if !ok || len(esc[outer.Common().Pos()]) == 0 {
+					continue
+				}
+				if outer.Common().StaticCallee() != fn && !slices.Contains(c.handedClosures(outer), fn) || callee == nil || !c.inlinedHere(outer.Common().Pos(), callee) {
+					continue
+				}
+				if own == nil {
+					own = c.reportsOf(callee)
+				}
+				for _, m := range esc[outer.Common().Pos()] {
+					if slices.Contains(own, m) {
+						return true
+					}
+				}
+			}
+		}
+	}
+	return false
+}
+
+// reportsOf is the messages, as escapeText has them, the compiler reports in
+// the body of fn when it compiles fn: from its escape report, or from fn's
+// summary when the report has nothing of fn's file.
+func (c *checker) reportsOf(fn *ssa.Function) []string {
+	if r, ok := c.reported[fn]; ok {
+		return r
+	}
+	var out []string
+	syn := fn.Syntax()
+	file := ""
+	if syn != nil {
+		file = filepath.Clean(c.fset.Position(syn.Pos()).Filename)
+	}
+	if es, ok := c.fileEscapes[file]; ok {
+		tf := c.fset.File(syn.Pos())
+		for _, e := range es {
+			if e.line > tf.LineCount() || constantText(e.msg) {
+				continue
+			}
+			pos := tf.LineStart(e.line) + token.Pos(e.col-1)
+			if pos >= syn.Pos() && pos < syn.End() && !slices.Contains(out, escapeText(e.msg)) {
+				out = append(out, escapeText(e.msg))
+			}
+		}
+		slices.Sort(out)
+	} else {
+		out = c.sums[summaryName(fn)].Reports
+	}
+	if c.reported == nil {
+		c.reported = map[*ssa.Function][]string{}
+	}
+	c.reported[fn] = out
+	return out
+}
+
+// qualifier matches a package name qualifying an identifier.
+var qualifier = regexp.MustCompile(`\b[A-Za-z_][A-Za-z0-9_]*\.`)
+
+// escapeText is msg without package qualifiers. The compiler names a type
+// relative to the package it compiles, so an escape reads "&Limiter{...}" in
+// the package that writes it and "&rate.Limiter{...}" where it is inlined.
+func escapeText(msg string) string {
+	return qualifier.ReplaceAllString(msg, "")
+}
+
+// byFile is es by the file each is in.
+func byFile(es []escape) map[string][]escape {
+	out := map[string][]escape{}
+	for _, e := range es {
+		out[e.file] = append(out[e.file], e)
+	}
+	return out
+}
+
+// namesAt is the messages of es, as they are, by position.
+func (c *checker) namesAt(es []escape) map[token.Pos][]string {
+	out := map[token.Pos][]string{}
+	for _, e := range es {
+		if pos, ok := c.posOf(e); ok {
+			out[pos] = append(out[pos], e.msg)
+		}
+	}
+	return out
+}
+
+// inlinedHere reports whether the compiler names g among the callees it
+// inlined at pos: by its name after the package or receiver, without type
+// arguments, which the compiler gives as shapes.
+func (c *checker) inlinedHere(pos token.Pos, g *ssa.Function) bool {
+	if g.Origin() != nil {
+		g = g.Origin()
+	}
+	return slices.ContainsFunc(c.inlinedAt[pos], func(name string) bool {
+		if i := strings.LastIndex(name, "["); i > 0 && strings.HasSuffix(name, "]") {
+			name = name[:i]
+		}
+		return strings.HasSuffix(name, "."+g.Name())
+	})
+}
+
+// messagesAt is the messages of es, as escapeText has them, by position.
+func (c *checker) messagesAt(es []escape) map[token.Pos][]string {
+	out := map[token.Pos][]string{}
+	for _, e := range es {
+		if pos, ok := c.posOf(e); ok {
+			out[pos] = append(out[pos], escapeText(e.msg))
+		}
+	}
+	return out
+}
+
+// inlinedEscape reports whether e, an escape at call, which the compiler
+// inlined, allocates in the caller, and if so how to name it. The caller's
+// boxing of a result does. So does the escape of an inlined body the
+// compiler never compiled on its own: that of the callee when it is a
+// closure, or of a closure call passes to a callee it inlines, which the
+// compiler inlines along with it. No other report of that escape exists. Any
+// other is the body's, which its own compile reports where it is written,
+// since inlining only ever removes escapes.
+func (c *checker) inlinedEscape(call ssa.CallInstruction, e escape) (string, bool) {
+	var callee *ssa.Function
+	if call != nil {
+		callee = call.Common().StaticCallee()
+	}
+	if r, ok := inlinedResult(callee, e.msg); ok {
+		return r, true
+	}
+	if callee == nil {
+		return "", false
+	}
+	if callee.Parent() != nil && c.ours(callee) {
+		return c.inlinedBody(callee, e)
+	}
+	for _, g := range c.handedClosures(call) {
+		if msg, ok := c.inlinedBody(g, e); ok {
+			return msg, true
+		}
+	}
+	return "", false
+}
+
+// inlinedBody reports whether e, an escape the compiler reports where it
+// inlined fn, a closure of the module, is fn's own, and if so how to name it.
+func (c *checker) inlinedBody(fn *ssa.Function, e escape) (string, bool) {
+	msg := e.msg
+	syn := fn.Syntax()
+	if syn == nil || c.compiledAlone(fn) {
+		return "", false
 	}
 	// An escape at a closure that does nothing that allocates is from what it
 	// calls, inlined in turn, such as another package's panic message.
-	if !c.allocates(callee) {
+	if !c.allocates(fn) {
 		return "", false
 	}
 	// A string constant the closure did not write or get passed is one from
@@ -4506,8 +4753,25 @@ func (c *checker) inlinedEscape(callee *ssa.Function, e escape, noted map[string
 			return "", false
 		}
 	}
-	c.inlinedBodies[callee] = true
-	return msg + " in the inlined " + funcName(callee), true
+	// The first escapes of a text, one for each call in the closure to a
+	// callee the compiler inlined here and whose own compile reports it, are
+	// those callees'.
+	at, _ := c.posOf(e)
+	calls := 0
+	for _, b := range fn.Blocks {
+		for _, in := range b.Instrs {
+			if call, ok := in.(ssa.CallInstruction); ok {
+				if g := call.Common().StaticCallee(); g != nil && c.inlinedHere(at, g) && slices.Contains(c.reportsOf(g), escapeText(msg)) {
+					calls++
+				}
+			}
+		}
+	}
+	if e.nth < calls {
+		return "", false
+	}
+	c.inlinedBodies[fn] = true
+	return msg + " in the inlined " + funcName(fn), true
 }
 
 func isStringLiteral(s string) bool {
@@ -4608,17 +4872,27 @@ func compilerEscapes(cfg Config, env []string, gcflags []string) (compilerReport
 		}
 		overlay = []string{"-overlay", f}
 	}
-	goenv := exec.Command("go", "env", "GOROOT", "GOMODCACHE")
+	goenv := exec.Command("go", "env", "GOROOT", "GOMODCACHE", "GOCACHE", "GOCACHEPROG")
 	goenv.Dir, goenv.Env = cfg.Dir, env
-	roots, err := goenv.Output()
+	out, err := goenv.Output()
 	if err != nil {
 		return compilerReport{}, err
+	}
+	vars := strings.Split(string(out), "\n")
+	if len(vars) < 4 {
+		return compilerReport{}, fmt.Errorf("go env printed %q", out)
+	}
+	roots := vars[:2]
+	gocache, checkCache := checkableCache(vars[2], vars[3])
+	buildEnv := env
+	if checkCache {
+		buildEnv = withGoDebug(env, "gocachehash=1")
 	}
 	paths := map[string]string{}
 	rr := &reportReader{asm: asm, file: func(reported string) string {
 		file, ok := paths[reported]
 		if !ok {
-			file = reportedFile(reported, cfg.Dir, append(strings.Fields(string(roots)), cfg.Dir, cfg.Root))
+			file = reportedFile(reported, cfg.Dir, append(roots, cfg.Dir, cfg.Root))
 			paths[reported] = file
 		}
 		return file
@@ -4635,9 +4909,17 @@ func compilerEscapes(cfg Config, env []string, gcflags []string) (compilerReport
 				args = append(args, "-gcflags=command-line-arguments="+flags)
 			}
 		}
-		args = append(append(args, "-o", os.DevNull), group...)
+		target := append([]string{"-o", os.DevNull}, group...)
+		if checkCache {
+			heal, err := healFlags(cfg.Dir, buildEnv, gocache, args, target)
+			if err != nil {
+				return compilerReport{}, err
+			}
+			args = append(args, heal...)
+		}
+		args = append(args, target...)
 		cmd := exec.Command("go", args...)
-		cmd.Dir, cmd.Env = cfg.Dir, env
+		cmd.Dir, cmd.Env = cfg.Dir, buildEnv
 		// The assembly of a large module runs to hundreds of megabytes, so it
 		// is read as it is written.
 		pr, pw := io.Pipe()
@@ -4651,7 +4933,7 @@ func compilerEscapes(cfg Config, env []string, gcflags []string) (compilerReport
 			pw.Close()
 			waited <- err
 		}()
-		rr.inlined, rr.found, rr.last.n = map[escape]int{}, nil, 0
+		rr.inlined, rr.found, rr.built, rr.last.n = map[escape]int{}, nil, nil, 0
 		scanErr := rr.read(pr)
 		io.Copy(io.Discard, pr)
 		if err := <-waited; err != nil {
@@ -4659,6 +4941,11 @@ func compilerEscapes(cfg Config, env []string, gcflags []string) (compilerReport
 		}
 		if scanErr != nil {
 			return compilerReport{}, scanErr
+		}
+		if checkCache {
+			if lost := lostOutput(gocache, reportedPackages(args, rr.built)); len(lost) > 0 {
+				return compilerReport{}, lostOutputError(lost)
+			}
 		}
 		reports := map[escape]int{}
 		for _, e := range rr.found {
@@ -4676,7 +4963,7 @@ func compilerEscapes(cfg Config, env []string, gcflags []string) (compilerReport
 			}
 		}
 	}
-	return compilerReport{escapes, rr.notes, rr.inlines, rr.zeroCopies, asm}, nil
+	return compilerReport{escapes, rr.notes, rr.inlines, rr.zeroCopies, rr.inlinedNames, asm}, nil
 }
 
 // reportReader reads go build's output with -m and -S: the compiler's
@@ -4688,6 +4975,8 @@ type reportReader struct {
 	// file names the file a diagnostic gives as reported.
 	file                       func(reported string) string
 	notes, inlines, zeroCopies []escape
+	inlinedNames               []escape
+	named                      map[escape]bool
 	// The compiler reports an inlined body's escapes at the call it was
 	// inlined into; the body's own compile reports them at their lines. It
 	// reports each once for each time it inlines the call, once in each
@@ -4695,6 +4984,9 @@ type reportReader struct {
 	// call, and found holds the escapes, of one build.
 	inlined map[escape]int
 	found   []escape
+	// built holds the packages one build compiled or took from the cache,
+	// from the action IDs go prints with GODEBUG=gocachehash=1.
+	built []builtPackage
 	// last is the end of the output, for an error to show.
 	last lastLines
 }
@@ -4709,6 +5001,12 @@ func (r *reportReader) read(in io.Reader) error {
 }
 
 func (r *reportReader) line(b []byte) {
+	if bytes.HasPrefix(b, []byte("HASH")) {
+		if p, ok := parseBuildHash(b); ok {
+			r.built = append(r.built, p)
+		}
+		return
+	}
 	r.last.add(b)
 	r.asm.line(b)
 	if len(b) == 0 || b[0] == '\t' || b[0] == ' ' {
@@ -4730,6 +5028,15 @@ func (r *reportReader) line(b []byte) {
 			r.inlines = append(r.inlines, at)
 		}
 		r.inlined[at]++
+		named := at
+		named.msg = strings.TrimPrefix(msg, "inlining call to ")
+		if !r.named[named] {
+			if r.named == nil {
+				r.named = map[escape]bool{}
+			}
+			r.named[named] = true
+			r.inlinedNames = append(r.inlinedNames, named)
+		}
 	case msg == "zero-copy string->[]byte conversion":
 		r.zeroCopies = append(r.zeroCopies, at)
 	case msg == "append escapes to heap":
@@ -4789,7 +5096,10 @@ func patternGroups(patterns []string) [][]string {
 // in place; and the assembly it printed.
 type compilerReport struct {
 	escapes, notes, inlines, zeroCopies []escape
-	asm                                 *asmReader
+	// inlinedNames holds each callee the compiler inlined at a call, as it
+	// names the callee, in msg.
+	inlinedNames []escape
+	asm          *asmReader
 }
 
 // reportedFile is the file at path, as the compiler's report gives it, built

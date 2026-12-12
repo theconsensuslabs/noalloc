@@ -232,6 +232,29 @@ func (c *checker) crossCheck(asm *asmReader, found map[string]map[int]*Finding) 
 		start, end := c.fset.Position(fn.Syntax().Pos()), c.fset.Position(fn.Syntax().End())
 		inlinedBodies = append(inlinedBodies, lines{start.Filename, start.Line, end.Line})
 	}
+	// A callee inlined from a generic function, which the compiler names
+	// with its type arguments, is compiled into the caller's package, so its
+	// allocation is at the call's line, which a finding that the line calls
+	// that callee explains. Any other callee's allocation is at its own lines.
+	inlinedLines := map[asmPos][]string{}
+	for pos, names := range c.inlinedAt {
+		p := c.fset.Position(pos)
+		at := asmPos{c.rel(p.Filename), p.Line}
+		for _, n := range names {
+			if strings.HasSuffix(n, "]") || strings.Contains(n, "](") || strings.Contains(n, "]).") {
+				inlinedLines[at] = append(inlinedLines[at], calleeKey(n))
+			}
+		}
+	}
+	callsInlined := func(at asmPos, reasons []string) bool {
+		return slices.ContainsFunc(reasons, func(r string) bool {
+			callee, ok := strings.CutPrefix(r, "calls ")
+			key := calleeKey(callee)
+			// The compiler leaves out the package of a callee in the
+			// package it compiles.
+			return ok && slices.ContainsFunc(inlinedLines[at], func(n string) bool { return n == key || strings.HasSuffix(key, "."+n) })
+		})
+	}
 	byStart := map[asmPos]string{}
 	for at, fns := range nested {
 		if len(fns) == 1 {
@@ -323,6 +346,9 @@ func (c *checker) crossCheck(asm *asmReader, found map[string]map[int]*Finding) 
 		case slices.ContainsFunc(inlinedBodies, func(b lines) bool { return b.file == file && b.start <= rc.line && rc.line <= b.end }):
 			x.flagged[fmt.Sprintf("%s:%d", c.rel(file), rc.line)] = true
 			return
+		case found[c.rel(file)][rc.line] != nil && callsInlined(asmPos{c.rel(file), rc.line}, found[c.rel(file)][rc.line].Reasons):
+			x.flagged[fmt.Sprintf("%s:%d", c.rel(file), rc.line)] = true
+			return
 		}
 		r := RuntimeCall{File: c.rel(file), Line: rc.line, Source: c.lineTokens(file, rc.line), Func: rc.symbol, Runtime: rc.fn}
 		if seen[r] {
@@ -371,6 +397,31 @@ var explainedBy = []struct {
 	// A defer in a loop and a go statement's closure are records the runtime
 	// or the compiled code allocates directly.
 	{regexp.MustCompile(`^(newobject|mallocgc.*|convT.*)$`), []string{"defer in a loop", "go statement"}},
+}
+
+// calleeKey is a function's name as both noalloc's findings and the
+// compiler's inlining notes can be reduced to: without its import path
+// before the package name, type arguments, parentheses, or pointer stars.
+// "(*example.com/p.T[int]).M" and "p.(*T[go.shape.int]).M" are both "p.T.M".
+func calleeKey(name string) string {
+	var b strings.Builder
+	depth := 0
+	for _, r := range name {
+		switch {
+		case r == '[':
+			depth++
+		case r == ']':
+			depth--
+		case depth > 0, r == '(', r == ')', r == '*':
+		default:
+			b.WriteRune(r)
+		}
+	}
+	key := b.String()
+	if i := strings.LastIndex(key, "/"); i >= 0 {
+		key = key[i+1:]
+	}
+	return key
 }
 
 // explains reports whether one of reasons accounts for a call to the runtime

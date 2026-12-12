@@ -62,3 +62,54 @@ func Count(b []byte) int {
 	c.n = len(b)
 	return c.n
 }
+
+// A Reservation is what Reserve returns.
+type Reservation struct{ n int }
+
+// Reserve returns a pointer to a local, which the compiler moves to the heap
+// in each caller it inlines Reserve into.
+func Reserve(n int) *Reservation {
+	r := Reservation{n: n}
+	return &r
+}
+
+// A Limiter is what NewLimiter makes.
+type Limiter struct{ n int }
+
+// NewLimiter returns a composite literal's address, which escapes in each
+// caller it is inlined into.
+func NewLimiter(n int) *Limiter { return &Limiter{n: n} }
+
+// A Map holds one value, which Compute replaces with what f returns.
+type Map[K comparable, V any] struct {
+	k K
+	v V
+}
+
+// Compute calls f with the value and keeps what it returns. The compiler
+// inlines it, and f with it.
+func (m *Map[K, V]) Compute(k K, f func(old V, loaded bool) V) {
+	m.k, m.v = k, f(m.v, m.k == k)
+}
+
+// Get returns what r holds.
+func (r *Reservation) Get() int { return r.n }
+
+var sinkM map[string]any
+
+// Keep keeps m and a map of its own. The compiler never inlines it.
+//
+//go:noinline
+func Keep(m map[string]any) {
+	sinkM = map[string]any{"m": m}
+}
+
+// Box returns a pointer to a copy of v. A generic function is compiled only
+// where it is instantiated, so its package's own compile reports nothing of it.
+func Box[T any](v T) *T { return &v }
+
+func newRes(n int) *Reservation { return &Reservation{n: n} }
+
+// Wrap returns what newRes, inlined, returns. The literal escapes in Wrap's
+// own compile, and stays local in a caller that inlines Wrap and keeps it.
+func Wrap(n int) *Reservation { return newRes(n) }
